@@ -21,6 +21,7 @@ router.get("/calls/:linkedid", ariController.showCall);
 router.post("/calls/:linkedid/waiting", ariController.startCallWaiting);
 router.post("/calls/:linkedid/waiting/stop", ariController.stopCallWaiting);
 router.post("/calls/:linkedid/media-session", ariController.startCallMediaSession);
+router.post("/calls/:linkedid/media-session/transfer", ariController.transferCallMediaSession);
 router.post("/calls/:linkedid/media-session/close", ariController.closeCallMediaSession);
 router.post("/calls/:linkedid/ai-session", ariController.startCallAiSession);
 router.post("/calls/:linkedid/ai-session/activate", ariController.activateCallAiSession);

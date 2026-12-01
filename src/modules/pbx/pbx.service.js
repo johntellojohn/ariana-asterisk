@@ -2183,6 +2183,30 @@ function registerActiveExtensionChecker(fn) {
     }
 }
 
+function setCallAnsweredExtension(linkedid, nextExtension = null) {
+    const key = String(linkedid || "").trim();
+    if (!key) return false;
+    const cleanExt = extractExtensionNumber(nextExtension) || null;
+    let updated = false;
+
+    const stateCall = callState.getCall(key);
+    if (stateCall) {
+        stateCall.answeredExtension = cleanExt;
+        updated = true;
+    }
+
+    const tracked = callsByLinkedId.get(key);
+    if (tracked) {
+        tracked.answeredExtension = cleanExt;
+        if (cleanExt) {
+            tracked.agentExtension = cleanExt;
+        }
+        updated = true;
+    }
+
+    return updated;
+}
+
 const TERMINAL_CALL_STATES = new Set(["ENDED", "ABANDONED", "CANCELLED", "NOANSWER", "BUSY", "FAILED"]);
 
 function isExtensionBusyLocally(extension) {
@@ -2532,6 +2556,7 @@ module.exports = {
     pauseQueueMember,
     syncQueuePresence,
     registerActiveExtensionChecker,
+    setCallAnsweredExtension,
     isExtensionBusyLocally,
     getQueueStatus,
     getCachedQueueSnapshot,

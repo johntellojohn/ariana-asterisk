@@ -250,6 +250,7 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
         mediaSessionsById.get(targetLinkedid);
 
     if (existing && existing.status !== "closed") {
+        clearDisconnectWsWatchdog(existing);
         existing.tenant = options.tenant || existing.tenant || null;
         existing.callbackUrl = options.callbackUrl || options.callback_url || existing.callbackUrl || null;
 
@@ -267,16 +268,71 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
             throw error;
         }
 
-        if (
-            options.owner === "agent" &&
-            options.agentId &&
-            String(existing.activeAgentId || "") !== String(options.agentId)
-        ) {
-            if (existing.agentWs && existing.agentWs.readyState === 1) {
-                existing.agentWs.close(1000, "agent_transferred");
-                existing.agentWs = null;
+        if (options.owner === "agent") {
+            const incomingExt = resolveAgentExtensionForSession(null, options);
+            const targetQueue = String(options.queue || existing.pausedQueue || "650").trim() || "650";
+            const prevExt = String(existing.pausedAgentExtension || "").trim() || null;
+
+            if (incomingExt && incomingExt !== prevExt) {
+                existing.pausedAgentExtension = incomingExt;
+                existing.pausedQueue = targetQueue;
+                if (typeof pbxService.setCallAnsweredExtension === "function") {
+                    pbxService.setCallAnsweredExtension(existing.linkedid, incomingExt);
+                }
+
+                if (typeof pbxService.pauseQueueMember === "function") {
+                    await pbxService.pauseQueueMember({
+                        extension: incomingExt,
+                        paused: true,
+                        reason: "in_call",
+                        queue: targetQueue,
+                    }).catch((err) => {
+                        console.warn("[ari:media] failed to pause target agent during transfer handoff", {
+                            linkedid: existing.linkedid,
+                            incomingExt,
+                            error: err.message,
+                        });
+                    });
+
+                    if (prevExt && !isExtensionInOtherOpenMediaSession(prevExt, existing)) {
+                        await pbxService.pauseQueueMember({
+                            extension: prevExt,
+                            paused: false,
+                            reason: "agent_transferred",
+                            queue: targetQueue,
+                        }).catch((err) => {
+                            console.warn("[ari:media] failed to unpause source agent during transfer handoff", {
+                                linkedid: existing.linkedid,
+                                prevExt,
+                                error: err.message,
+                            });
+                        });
+                    }
+                }
+
+                console.log("[ari:media] transferred paused queue member", {
+                    linkedid: existing.linkedid,
+                    fromExt: prevExt,
+                    toExt: incomingExt,
+                    queue: targetQueue,
+                });
             }
-            refreshAgentWebSocketAccess(existing, options.agentId);
+
+            if (
+                options.agentId &&
+                String(existing.activeAgentId || "") !== String(options.agentId)
+            ) {
+                if (existing.agentWs && existing.agentWs.readyState === 1) {
+                    existing.agentWs.close(1000, "agent_transferred");
+                    existing.agentWs = null;
+                }
+                existing.transferPending = false;
+                refreshAgentWebSocketAccess(existing, options.agentId);
+            }
+
+            if (!(existing.agentWs && existing.agentWs.readyState === 1)) {
+                scheduleDisconnectWsWatchdog(existing);
+            }
         }
 
         return snapshotMediaSession(existing);
@@ -741,6 +797,154 @@ function clearOrphanWsWatchdog(session) {
     }
 }
 
+function clearDisconnectWsWatchdog(session) {
+    if (session && session.disconnectWsTimer) {
+        clearTimeout(session.disconnectWsTimer);
+        session.disconnectWsTimer = null;
+    }
+}
+
+function isExtensionInOtherOpenMediaSession(extension, excludeSession = null) {
+    const clean = String(extension || "").trim();
+    if (!clean) return false;
+    for (const other of mediaSessionsById.values()) {
+        if (other !== excludeSession && other.status !== "closed" && String(other.pausedAgentExtension || "").trim() === clean) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function scheduleDisconnectWsWatchdog(session) {
+    clearDisconnectWsWatchdog(session);
+
+    const timeoutMs = Number(env.ariMediaDisconnectTimeoutMs || 0);
+    if (!session || session.owner !== "agent" || session.status === "closed" || timeoutMs <= 0) {
+        return;
+    }
+
+    session.disconnectWsTimer = setTimeout(() => {
+        session.disconnectWsTimer = null;
+
+        if (session.status === "closed" || session.owner !== "agent") {
+            return;
+        }
+        if (session.agentWs && session.agentWs.readyState === 1) {
+            return;
+        }
+
+        console.warn("[ari:media] closing abandoned media session after agent websocket disconnect", {
+            linkedid: session.linkedid,
+            sessionId: session.id,
+            rtpPort: session.rtpPort,
+            timeoutMs,
+            pausedAgentExtension: session.pausedAgentExtension || null,
+            transferPending: Boolean(session.transferPending),
+        });
+
+        closeMediaSession(session.id, "agent_ws_disconnect_timeout", {
+            hangupChannel: true,
+            unpauseImmediate: true,
+            unpauseReason: "agent_ws_disconnect_timeout",
+        }).catch((error) => {
+            console.warn("[ari:media] abandoned media session close failed", {
+                linkedid: session.linkedid,
+                message: error.message,
+            });
+        });
+    }, timeoutMs);
+
+    if (typeof session.disconnectWsTimer.unref === "function") {
+        session.disconnectWsTimer.unref();
+    }
+}
+
+async function prepareAgentTransfer(idOrLinkedid, options = {}) {
+    const key = String(idOrLinkedid || "").trim();
+    const session = mediaSessionsById.get(key) || mediaSessionsByLinkedId.get(key);
+
+    if (!session || session.status === "closed") {
+        return null;
+    }
+
+    if (session.owner !== "agent") {
+        return {
+            ...snapshotMediaSession(session),
+            sourceExtensionReleased: null,
+            sourceUnpaused: false,
+        };
+    }
+
+    clearOrphanWsWatchdog(session);
+    clearDisconnectWsWatchdog(session);
+
+    if (session.agentWs && session.agentWs.readyState === 1) {
+        session.agentWs.close(1000, "agent_transferred");
+        session.agentWs = null;
+    }
+
+    const sourceExt = String(
+        session.pausedAgentExtension ||
+        options.fromExtension ||
+        options.from_extension ||
+        ""
+    ).trim() || null;
+    const queue = String(options.queue || session.pausedQueue || "650").trim() || "650";
+    const toAgentId = options.toAgentId || options.to_agent_id || null;
+    const toExt = String(options.toExtension || options.to_extension || "").trim() || null;
+
+    session.pausedAgentExtension = null;
+    session.status = "agent_waiting";
+    session.transferPending = true;
+    session.transferTargetAgentId = toAgentId ? String(toAgentId) : null;
+    session.transferTargetExtension = toExt;
+    session.updatedAt = new Date().toISOString();
+
+    if (typeof pbxService.setCallAnsweredExtension === "function") {
+        pbxService.setCallAnsweredExtension(session.linkedid, null);
+    }
+
+    let sourceUnpaused = false;
+    if (sourceExt && typeof pbxService.pauseQueueMember === "function" && !isExtensionInOtherOpenMediaSession(sourceExt, session)) {
+        try {
+            await pbxService.pauseQueueMember({
+                extension: sourceExt,
+                paused: false,
+                reason: "agent_transferred",
+                queue,
+            });
+            sourceUnpaused = true;
+        } catch (err) {
+            console.warn("[ari:media] failed to unpause source agent on transfer prepare", {
+                linkedid: session.linkedid,
+                sourceExt,
+                error: err.message,
+            });
+        }
+    }
+
+    if (toAgentId) {
+        refreshAgentWebSocketAccess(session, toAgentId);
+    }
+
+    scheduleDisconnectWsWatchdog(session);
+
+    console.log("[ari:media] prepared agent transfer and released source extension", {
+        linkedid: session.linkedid,
+        fromExt: sourceExt,
+        sourceUnpaused,
+        toAgentId: toAgentId ? String(toAgentId) : null,
+        toExt,
+        queue,
+    });
+
+    return {
+        ...snapshotMediaSession(session),
+        sourceExtensionReleased: sourceExt,
+        sourceUnpaused,
+    };
+}
+
 function scheduleOrphanWsWatchdog(session) {
     clearOrphanWsWatchdog(session);
 
@@ -794,6 +998,11 @@ async function closeMediaSession(idOrLinkedid, reason = "closed", options = {}) 
     }
 
     clearOrphanWsWatchdog(session);
+    clearDisconnectWsWatchdog(session);
+
+    if (typeof pbxService.setCallAnsweredExtension === "function") {
+        pbxService.setCallAnsweredExtension(session.linkedid, null);
+    }
 
     session.status = "closed";
     session.closedAt = new Date().toISOString();
@@ -1016,10 +1225,12 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
     const negotiatedCodec = requestedCodec === "ulaw" ? "ulaw" : "pcm48";
 
     clearOrphanWsWatchdog(session);
+    clearDisconnectWsWatchdog(session);
 
     session.agentWs = ws;
     session.agentCodec = negotiatedCodec;
     session.activeAgentId = options.agentId || null;
+    session.transferPending = false;
     session.status = "agent_connected";
     session.updatedAt = new Date().toISOString();
     session.disconnectToneArmed = false;
@@ -1081,6 +1292,10 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
             code,
             reason: reason ? reason.toString() : "",
         });
+
+        if (session.status !== "closed" && session.owner === "agent" && !session.agentWs) {
+            scheduleDisconnectWsWatchdog(session);
+        }
     });
 
     ws.on("error", (error) => {
@@ -1203,7 +1418,22 @@ function activateAiOwner(idOrLinkedid, options = {}) {
     }
 
     clearOrphanWsWatchdog(session);
+    clearDisconnectWsWatchdog(session);
     clearAsteriskAudioQueue(session.id, "human_to_ai_transfer");
+    const prevPausedExt = String(session.pausedAgentExtension || "").trim() || null;
+    const prevQueue = String(session.pausedQueue || "650").trim() || "650";
+    session.pausedAgentExtension = null;
+    if (typeof pbxService.setCallAnsweredExtension === "function") {
+        pbxService.setCallAnsweredExtension(session.linkedid, null);
+    }
+    if (prevPausedExt && typeof pbxService.pauseQueueMember === "function" && !isExtensionInOtherOpenMediaSession(prevPausedExt, session)) {
+        pbxService.pauseQueueMember({
+            extension: prevPausedExt,
+            paused: false,
+            reason: "transferred_to_ai",
+            queue: prevQueue,
+        }).catch(() => {});
+    }
     session.owner = "ai";
     session.aiAgentId = options.agentId || options.agent_id || null;
     session.lastTransferId = transferId;
@@ -2031,6 +2261,7 @@ module.exports = {
     listMediaSessions,
     getMediaStats,
     closeMediaSession,
+    prepareAgentTransfer,
     attachAgentWebSocket,
     activateAgentOwner,
     activateAiOwner,

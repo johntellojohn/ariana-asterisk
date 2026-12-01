@@ -249,6 +249,35 @@ async function startCallMediaSession(req, res, next) {
     }
 }
 
+async function transferCallMediaSession(req, res, next) {
+    try {
+        const linkedid = req.params.linkedid;
+        const session = await ariMediaService.prepareAgentTransfer(linkedid, {
+            fromAgentId: req.body?.from_agent_id || req.body?.fromAgentId || null,
+            fromExtension: req.body?.from_extension || req.body?.fromExtension || null,
+            toAgentId: req.body?.to_agent_id || req.body?.toAgentId || null,
+            toExtension: req.body?.to_extension || req.body?.toExtension || null,
+            queue: req.body?.queue || null,
+        });
+
+        if (!session) {
+            return res.json({
+                ok: true,
+                skipped: true,
+                reason: "media_session_not_found",
+                data: null,
+            });
+        }
+
+        res.json({
+            ok: true,
+            data: session,
+        });
+    } catch (error) {
+        next(error);
+    }
+}
+
 async function closeCallMediaSession(req, res, next) {
     try {
         const linkedid = req.params.linkedid;
@@ -573,6 +602,7 @@ module.exports = {
     showSession,
     showCall,
     startCallMediaSession,
+    transferCallMediaSession,
     closeCallMediaSession,
     startCallAiSession,
     activateCallAiSession,

@@ -162,6 +162,114 @@ async function run() {
             pbxService.syncQueuePresence = origSyncPresence;
         }
 
+        // 4. Verify transfer handoff + prepareAgentTransfer + disconnect watchdog (no zombie 2h lock)
+        const origDisconnectTimeout = env.ariMediaDisconnectTimeoutMs;
+        const origAutoUnpauseDelay = env.ariMediaAutoUnpauseDelayMs;
+        try {
+            env.ariMediaDisconnectTimeoutMs = 60;
+            env.ariMediaAutoUnpauseDelayMs = 0;
+
+            const transferEvents = [];
+            pbxService.pauseQueueMember = async (opts) => {
+                transferEvents.push(`${opts.extension}:${opts.paused}:${opts.reason}`);
+                return { extension: opts.extension, paused: Boolean(opts.paused), skipped: false, results: [{ ok: true }] };
+            };
+
+            const closedSockets = [];
+            const fakeSession = {
+                id: "ms-transfer-1",
+                linkedid: "1796149186.4119",
+                owner: "agent",
+                status: "agent_connected",
+                activeAgentId: "97",
+                pausedAgentExtension: "150",
+                pausedQueue: "650",
+                wsKey: "key-orig",
+                agentWs: {
+                    readyState: 1,
+                    close(code, reason) {
+                        closedSockets.push({ code, reason });
+                        this.readyState = 3;
+                    },
+                },
+                ariClient: { ariRequest: async () => ({}) },
+            };
+            ariMediaService.__test.registerMediaSession(fakeSession);
+            assert.strictEqual(pbxService.isExtensionBusyLocally("150"), true, "150 must be busy before transfer");
+
+            // 4a. Source agent transfers -> immediately unpauses 150 and marks 150 NOT busy locally
+            const prep = await ariMediaService.prepareAgentTransfer("1796149186.4119", {
+                fromAgentId: "97",
+                fromExtension: "150",
+                toAgentId: "2",
+                toExtension: "101",
+                queue: "650",
+            });
+            assert.strictEqual(prep.sourceExtensionReleased, "150");
+            assert.strictEqual(prep.sourceUnpaused, true);
+            assert.strictEqual(pbxService.isExtensionBusyLocally("150"), false, "150 must NOT be busy after transfer prepare");
+            assert.strictEqual(closedSockets.length, 1);
+            assert.strictEqual(closedSockets[0].reason, "agent_transferred");
+
+            // 4b. Target agent (101) takes over existing session -> pauses 101 and updates pausedAgentExtension
+            const tookOver = await ariMediaService.startMediaSessionByLinkedId("1796149186.4119", {
+                owner: "agent",
+                agentId: "2",
+                agentExtension: "101",
+                queue: "650",
+            });
+            assert.strictEqual(tookOver.pausedAgentExtension, "101");
+            assert.strictEqual(pbxService.isExtensionBusyLocally("101"), true, "101 must be busy after taking over transfer");
+            assert.strictEqual(pbxService.isExtensionBusyLocally("150"), false, "150 must remain free");
+
+            // 4c. Wait for disconnect watchdog (since target WS never connected) -> auto closes zombie & unpauses 101
+            await new Promise((r) => setTimeout(r, 120));
+            assert.strictEqual(fakeSession.status, "closed", "Abandoned session must auto-close via disconnect watchdog");
+            assert.strictEqual(fakeSession.closeReason, "agent_ws_disconnect_timeout");
+            assert.strictEqual(pbxService.isExtensionBusyLocally("101"), false, "101 must be free after watchdog close");
+            assert.deepStrictEqual(transferEvents, [
+                "150:false:agent_transferred",
+                "101:true:in_call",
+                "101:false:agent_ws_disconnect_timeout",
+            ]);
+
+            // 4d. Direct handoff without prepareAgentTransfer also swaps 150 -> 101 cleanly
+            const directEvents = [];
+            pbxService.pauseQueueMember = async (opts) => {
+                directEvents.push(`${opts.extension}:${opts.paused}:${opts.reason}`);
+                return { extension: opts.extension, paused: Boolean(opts.paused), skipped: false, results: [{ ok: true }] };
+            };
+            const fakeSession2 = {
+                id: "ms-transfer-2",
+                linkedid: "1796149186.4120",
+                owner: "agent",
+                status: "agent_connected",
+                activeAgentId: "97",
+                pausedAgentExtension: "150",
+                pausedQueue: "650",
+                wsKey: "key-orig-2",
+                agentWs: null,
+                ariClient: { ariRequest: async () => ({}) },
+            };
+            ariMediaService.__test.registerMediaSession(fakeSession2);
+            const swapped = await ariMediaService.startMediaSessionByLinkedId("1796149186.4120", {
+                owner: "agent",
+                agentId: "2",
+                agentExtension: "101",
+                queue: "650",
+            });
+            assert.strictEqual(swapped.pausedAgentExtension, "101");
+            assert.deepStrictEqual(directEvents, [
+                "101:true:in_call",
+                "150:false:agent_transferred",
+            ]);
+            await ariMediaService.closeMediaSession("ms-transfer-2", "test_cleanup", { unpauseImmediate: true });
+            ariMediaService.__test.resetMediaSessions();
+        } finally {
+            env.ariMediaDisconnectTimeoutMs = origDisconnectTimeout;
+            env.ariMediaAutoUnpauseDelayMs = origAutoUnpauseDelay;
+        }
+
         console.log("PASS test-ari-prepause-before-redirect");
     } finally {
         pbxService.pauseQueueMember = origPause;
