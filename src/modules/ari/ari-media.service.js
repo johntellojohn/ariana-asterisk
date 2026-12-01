@@ -24,20 +24,47 @@ const {
 
 const mediaSessionsById = new Map();
 const mediaSessionsByLinkedId = new Map();
+const startingPausedExtCounts = new Map();
+
+function hasActiveMediaSessionForExtension(ext, excludeSession = null) {
+    const clean = String(ext || "").trim();
+    if (!clean) return false;
+    for (const session of mediaSessionsById.values()) {
+        if (session !== excludeSession && session.status !== "closed") {
+            const pausedExt = String(session.pausedAgentExtension || "").trim();
+            if (pausedExt && pausedExt === clean) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function resolveAgentExtensionForSession(call, options = {}) {
+    let agentExt =
+        options.agent_extension ||
+        options.agentExtension ||
+        options.extension ||
+        call?.answeredExtension ||
+        call?.agentExtension ||
+        null;
+    if (agentExt && String(agentExt).trim() === String(call?.queue || "").trim()) {
+        agentExt = null;
+    }
+    if (!agentExt && options.agentId && String(options.agentId).length >= 3) {
+        agentExt = String(options.agentId);
+    }
+    return agentExt ? String(agentExt).trim() : null;
+}
 
 if (typeof pbxService.registerActiveExtensionChecker === "function") {
     pbxService.registerActiveExtensionChecker((ext) => {
         const clean = String(ext || "").trim();
         if (!clean) return false;
-        for (const session of mediaSessionsById.values()) {
-            if (session.status !== "closed") {
-                const pausedExt = String(session.pausedAgentExtension || "").trim();
-                if (pausedExt && pausedExt === clean) {
-                    return true;
-                }
-            }
+        if ((startingPausedExtCounts.get(clean) || 0) > 0) {
+            return true;
         }
-        return false;
+        return hasActiveMediaSessionForExtension(clean);
     });
 }
 
@@ -281,93 +308,174 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
         registerPbxAliasesForCall(targetLinkedid, null, targetAriClient);
     }
 
+    // Pausar al asesor en la cola PBX ANTES de redirigir la llamada fuera de Queue() hacia Stasis/Bridge.
+    // Así se elimina la ventana de ~45ms donde Asterisk veía libre Local/{ext}@ariana-web-agent/n
+    // y le enviaba otra llamada fantasma que ocupaba la extensión durante todo el timeout=20s.
+    const prePbxCall = typeof pbxService.getCallByLinkedId === "function"
+        ? pbxService.getCallByLinkedId(targetLinkedid)
+        : null;
+    const preAgentExt = resolveAgentExtensionForSession(prePbxCall, options);
+    const preAgentQueue = String(prePbxCall?.queue || options.queue || "650").trim() || "650";
+    let prePausedHere = false;
+    let prePausedTracked = false;
+
+    if (preAgentExt && typeof pbxService.pauseQueueMember === "function") {
+        startingPausedExtCounts.set(preAgentExt, (startingPausedExtCounts.get(preAgentExt) || 0) + 1);
+        prePausedTracked = true;
+        try {
+            const pauseResult = await pbxService.pauseQueueMember({
+                extension: preAgentExt,
+                paused: true,
+                reason: "in_call",
+                queue: preAgentQueue,
+            });
+            prePausedHere = Boolean(
+                !pauseResult?.skipped &&
+                (pauseResult?.ok || pauseResult?.results?.some((r) => r.ok && !r.skipped))
+            );
+            console.log("[ari:media] agent paused in queue before Stasis redirect", {
+                agentExt: preAgentExt,
+                queue: preAgentQueue,
+                linkedid: targetLinkedid,
+                skipped: Boolean(pauseResult?.skipped),
+            });
+        } catch (err) {
+            console.warn("[ari:media] failed to pre-pause agent in queue", {
+                agentExt: preAgentExt,
+                error: err.message,
+            });
+        }
+    }
+
+    const releaseStartingExtCount = () => {
+        if (!prePausedTracked || !preAgentExt) return;
+        prePausedTracked = false;
+        const remaining = (startingPausedExtCounts.get(preAgentExt) || 1) - 1;
+        if (remaining > 0) {
+            startingPausedExtCounts.set(preAgentExt, remaining);
+        } else {
+            startingPausedExtCounts.delete(preAgentExt);
+        }
+    };
+
+    const rollbackPrePausedAgent = async (rollbackReason = "media_start_failed") => {
+        releaseStartingExtCount();
+        if (!prePausedHere || !preAgentExt || typeof pbxService.pauseQueueMember !== "function") {
+            return;
+        }
+        prePausedHere = false;
+        if (hasActiveMediaSessionForExtension(preAgentExt) || (startingPausedExtCounts.get(preAgentExt) || 0) > 0) {
+            return;
+        }
+        await pbxService.pauseQueueMember({
+            extension: preAgentExt,
+            paused: false,
+            reason: rollbackReason,
+            queue: preAgentQueue,
+        }).catch((err) => {
+            console.warn("[ari:media] failed to rollback pre-paused agent", {
+                agentExt: preAgentExt,
+                error: err.message,
+            });
+        });
+    };
+
     let bridgeToken = null;
     let redirectedPbxChannel = null;
-    let baseSession = targetAriClient.getSessionByLinkedId(targetLinkedid);
-    if (!baseSession && outboundKey) {
-        baseSession = targetAriClient.getSessionByLinkedId(outboundKey);
-    }
+    let baseSession = null;
+    let bridgedSession = null;
+    let resolvedRtpHost = null;
 
-    if (useSipBridge && (!baseSession || !baseSession.inStasis)) {
-        const preferredAgentExt = String(
-            options.agentExtension || options.agent_extension || options.extension || ""
-        ).trim();
-        bridgeToken = ariBridgeService.registerBridgeToken(targetLinkedid, {
-            agentId: options.agentId || null,
-        });
-        console.log("[ari:media] redirecting call via SIP Media Bridge", {
-            targetLinkedid,
-            bridgeToken,
-            dialContext: env.sipBridgeDialContext,
-            agentExtension: preferredAgentExt || null,
-        });
-        const redirectOutcome = await redirectTrackedCallToSipBridge(targetLinkedid, bridgeToken, {
-            agentExtension: preferredAgentExt || null,
-        });
-        redirectedPbxChannel = redirectOutcome.channel;
-        baseSession = await waitForAriSession(
-            targetLinkedid,
-            redirectOutcome.failed ? 150 : (env.sipBridgeWaitMs || env.ariStasisWaitMs),
-            [bridgeToken, outboundKey, redirectedPbxChannel],
-            targetAriClient
-        );
-    } else if ((!baseSession || !baseSession.inStasis) && env.ariStasisRedirectEnabled && !isOutbound) {
-        console.log("[ari:media] redirecting call to Stasis", {
-            targetLinkedid,
-            hasSession: Boolean(baseSession),
-            inStasis: Boolean(baseSession?.inStasis),
-        });
-        const redirectOutcome = await redirectTrackedCallToStasis(targetLinkedid);
-        redirectedPbxChannel = redirectOutcome.channel;
-        baseSession = await waitForAriSession(
-            targetLinkedid,
-            redirectOutcome.failed ? 150 : env.ariStasisWaitMs,
-            [outboundKey, redirectedPbxChannel],
-            targetAriClient
-        );
-    } else if (isOutbound && (!baseSession || !baseSession.inStasis)) {
-        console.log("[ari:media] waiting for outbound call to enter Stasis without redirect", {
-            targetLinkedid,
-            outboundKey,
-            hasSession: Boolean(baseSession),
-            inStasis: Boolean(baseSession?.inStasis),
-        });
-        baseSession = await waitForAriSession(targetLinkedid, env.ariStasisWaitMs, outboundKey, targetAriClient);
-    }
-
-    if (!baseSession) {
-        if (bridgeToken) {
-            ariBridgeService.releaseBridgeToken(bridgeToken);
+    try {
+        baseSession = targetAriClient.getSessionByLinkedId(targetLinkedid);
+        if (!baseSession && outboundKey) {
+            baseSession = targetAriClient.getSessionByLinkedId(outboundKey);
         }
-        const error = new Error("ARI session not found for linkedid: " + targetLinkedid);
-        error.status = 404;
-        throw error;
-    }
 
-    if (!baseSession.inStasis) {
-        if (bridgeToken) {
-            ariBridgeService.releaseBridgeToken(bridgeToken);
+        if (useSipBridge && (!baseSession || !baseSession.inStasis)) {
+            const preferredAgentExt = String(
+                options.agentExtension || options.agent_extension || options.extension || ""
+            ).trim();
+            bridgeToken = ariBridgeService.registerBridgeToken(targetLinkedid, {
+                agentId: options.agentId || null,
+            });
+            console.log("[ari:media] redirecting call via SIP Media Bridge", {
+                targetLinkedid,
+                bridgeToken,
+                dialContext: env.sipBridgeDialContext,
+                agentExtension: preferredAgentExt || null,
+            });
+            const redirectOutcome = await redirectTrackedCallToSipBridge(targetLinkedid, bridgeToken, {
+                agentExtension: preferredAgentExt || null,
+            });
+            redirectedPbxChannel = redirectOutcome.channel;
+            baseSession = await waitForAriSession(
+                targetLinkedid,
+                redirectOutcome.failed ? 150 : (env.sipBridgeWaitMs || env.ariStasisWaitMs),
+                [bridgeToken, outboundKey, redirectedPbxChannel],
+                targetAriClient
+            );
+        } else if ((!baseSession || !baseSession.inStasis) && env.ariStasisRedirectEnabled && !isOutbound) {
+            console.log("[ari:media] redirecting call to Stasis", {
+                targetLinkedid,
+                hasSession: Boolean(baseSession),
+                inStasis: Boolean(baseSession?.inStasis),
+            });
+            const redirectOutcome = await redirectTrackedCallToStasis(targetLinkedid);
+            redirectedPbxChannel = redirectOutcome.channel;
+            baseSession = await waitForAriSession(
+                targetLinkedid,
+                redirectOutcome.failed ? 150 : env.ariStasisWaitMs,
+                [outboundKey, redirectedPbxChannel],
+                targetAriClient
+            );
+        } else if (isOutbound && (!baseSession || !baseSession.inStasis)) {
+            console.log("[ari:media] waiting for outbound call to enter Stasis without redirect", {
+                targetLinkedid,
+                outboundKey,
+                hasSession: Boolean(baseSession),
+                inStasis: Boolean(baseSession?.inStasis),
+            });
+            baseSession = await waitForAriSession(targetLinkedid, env.ariStasisWaitMs, outboundKey, targetAriClient);
         }
-        const error = new Error(
-            useSipBridge
-                ? `El puente SIP no entro en Stasis(${targetAppName}) para ${targetLinkedid}. Verifica el trunk SIP [ariana-bridge-sip] y contexto [${env.sipBridgeDialContext}] en Issabel.`
-                : `El canal (${baseSession.channelId || targetLinkedid}) no ingresó a Stasis. Verifica que el contexto [${env.ariStasisContext}] esté configurado en extensions_custom.conf de Asterisk.`
-        );
-        error.status = 422;
-        throw error;
-    }
 
-    if (!baseSession.answeredAt && !["answered", "bridged"].includes(baseSession.status)) {
-        await targetAriClient.answerCallByLinkedId(targetLinkedid);
-        if (typeof targetAriClient.stopMoh === "function") {
-            await targetAriClient.stopMoh(targetLinkedid).catch(() => {});
+        if (!baseSession) {
+            if (bridgeToken) {
+                ariBridgeService.releaseBridgeToken(bridgeToken);
+            }
+            const error = new Error("ARI session not found for linkedid: " + targetLinkedid);
+            error.status = 404;
+            throw error;
         }
-    }
 
-    const bridgedSession = await targetAriClient.ensureCallBridgeByLinkedId(targetLinkedid);
-    const resolvedRtpHost = useSipBridge
-        ? await resolveRtpTargetHost(env.sipBridgeRtpHost || "api")
-        : env.ariExternalMediaHost;
+        if (!baseSession.inStasis) {
+            if (bridgeToken) {
+                ariBridgeService.releaseBridgeToken(bridgeToken);
+            }
+            const error = new Error(
+                useSipBridge
+                    ? `El puente SIP no entro en Stasis(${targetAppName}) para ${targetLinkedid}. Verifica el trunk SIP [ariana-bridge-sip] y contexto [${env.sipBridgeDialContext}] en Issabel.`
+                    : `El canal (${baseSession.channelId || targetLinkedid}) no ingresó a Stasis. Verifica que el contexto [${env.ariStasisContext}] esté configurado en extensions_custom.conf de Asterisk.`
+            );
+            error.status = 422;
+            throw error;
+        }
+
+        if (!baseSession.answeredAt && !["answered", "bridged"].includes(baseSession.status)) {
+            await targetAriClient.answerCallByLinkedId(targetLinkedid);
+            if (typeof targetAriClient.stopMoh === "function") {
+                await targetAriClient.stopMoh(targetLinkedid).catch(() => {});
+            }
+        }
+
+        bridgedSession = await targetAriClient.ensureCallBridgeByLinkedId(targetLinkedid);
+        resolvedRtpHost = useSipBridge
+            ? await resolveRtpTargetHost(env.sipBridgeRtpHost || "api")
+            : env.ariExternalMediaHost;
+    } catch (preError) {
+        await rollbackPrePausedAgent("media_start_failed");
+        throw preError;
+    }
 
     const mediaSession = createMediaSession(targetLinkedid, bridgedSession, {
         ...options,
@@ -378,7 +486,12 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
         pbxChannel: redirectedPbxChannel,
         rtpHost: resolvedRtpHost,
     });
+    if (preAgentExt) {
+        mediaSession.pausedAgentExtension = preAgentExt;
+        mediaSession.pausedQueue = preAgentQueue;
+    }
     mediaSessionsById.set(mediaSession.id, mediaSession);
+    releaseStartingExtCount();
 
     const aliases = new Set([targetLinkedid]);
     if (bridgedSession?.linkedid) aliases.add(String(bridgedSession.linkedid));
@@ -403,42 +516,32 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
         mediaSession.updatedAt = new Date().toISOString();
         scheduleOrphanWsWatchdog(mediaSession);
 
-        const call = typeof pbxService.getCallByLinkedId === "function" ? pbxService.getCallByLinkedId(targetLinkedid) : null;
-        let agentExt =
-            options.agent_extension ||
-            options.agentExtension ||
-            options.extension ||
-            call?.answeredExtension ||
-            call?.agentExtension ||
-            null;
-        if (agentExt && String(agentExt).trim() === String(call?.queue || "").trim()) {
-            agentExt = null;
-        }
-        if (!agentExt && options.agentId && String(options.agentId).length >= 3) {
-            agentExt = String(options.agentId);
-        }
-        if (agentExt && typeof pbxService.pauseQueueMember === "function") {
-            mediaSession.pausedAgentExtension = String(agentExt).trim();
-            mediaSession.pausedQueue = call?.queue || options.queue || "650";
-            pbxService.pauseQueueMember({
-                extension: mediaSession.pausedAgentExtension,
-                paused: true,
-                reason: "in_call",
-                queue: mediaSession.pausedQueue,
-            })
-                .then(() => {
-                    console.log("[ari:media] agent paused in queue during active call", {
-                        agentExt: mediaSession.pausedAgentExtension,
-                        queue: mediaSession.pausedQueue,
-                        linkedid: targetLinkedid,
-                    });
+        if (!mediaSession.pausedAgentExtension && typeof pbxService.pauseQueueMember === "function") {
+            const call = typeof pbxService.getCallByLinkedId === "function" ? pbxService.getCallByLinkedId(targetLinkedid) : null;
+            const agentExt = resolveAgentExtensionForSession(call, options);
+            if (agentExt) {
+                mediaSession.pausedAgentExtension = agentExt;
+                mediaSession.pausedQueue = String(call?.queue || options.queue || "650").trim() || "650";
+                pbxService.pauseQueueMember({
+                    extension: mediaSession.pausedAgentExtension,
+                    paused: true,
+                    reason: "in_call",
+                    queue: mediaSession.pausedQueue,
                 })
-                .catch((err) => {
-                    console.warn("[ari:media] failed to pause agent in queue", {
-                        agentExt: mediaSession.pausedAgentExtension,
-                        error: err.message,
+                    .then(() => {
+                        console.log("[ari:media] agent paused in queue during active call", {
+                            agentExt: mediaSession.pausedAgentExtension,
+                            queue: mediaSession.pausedQueue,
+                            linkedid: targetLinkedid,
+                        });
+                    })
+                    .catch((err) => {
+                        console.warn("[ari:media] failed to pause agent in queue", {
+                            agentExt: mediaSession.pausedAgentExtension,
+                            error: err.message,
+                        });
                     });
-                });
+            }
         }
 
         return snapshotMediaSession(mediaSession);
@@ -451,7 +554,11 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
             url: error.config?.url,
             method: error.config?.method,
         });
-        await closeMediaSession(mediaSession.id, "start_failed").catch(() => {});
+        await closeMediaSession(mediaSession.id, "start_failed", {
+            unpauseImmediate: prePausedHere,
+            unpauseReason: "start_failed",
+            skipUnpause: !prePausedHere && Boolean(preAgentExt),
+        }).catch(() => {});
         throw error;
     }
 }
