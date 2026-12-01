@@ -4,6 +4,7 @@ const env = require("../src/config/env");
 const ariService = require("../src/modules/ari/ari.service");
 const ariMediaService = require("../src/modules/ari/ari-media.service");
 const pbxService = require("../src/modules/pbx/pbx.service");
+const pbxController = require("../src/modules/pbx/pbx.controller");
 
 async function run() {
     const origPause = pbxService.pauseQueueMember;
@@ -103,6 +104,63 @@ async function run() {
             "pause:101:true:in_call",
             "redirect:1796146383.1999",
         ]);
+
+        // 3. Verify pbx.controller ignores sync-presence and queuePause from a foreign tenant
+        const origTenant = env.laravelTenantDatabase;
+        const origSyncPresence = pbxService.syncQueuePresence;
+        let syncCalls = 0;
+        let pauseCalls = 0;
+        try {
+            env.laravelTenantDatabase = "sigcrm_intelho";
+            pbxService.syncQueuePresence = async () => {
+                syncCalls += 1;
+                return { queue: "650", online: ["101", "150"], all: ["101", "150"] };
+            };
+            pbxService.pauseQueueMember = async () => {
+                pauseCalls += 1;
+                return { ok: true };
+            };
+
+            const mockRes = () => {
+                const out = { statusCode: 200, body: null };
+                return {
+                    out,
+                    status(code) { out.statusCode = code; return this; },
+                    json(payload) { out.body = payload; return this; },
+                };
+            };
+
+            const foreignSync = mockRes();
+            await pbxController.syncQueuePresence(
+                { body: { tenant: "sigcrm_clinmeydsa", queue: "650", online_extensions: [], all_extensions: ["150"] }, headers: {} },
+                foreignSync,
+                (e) => { throw e; }
+            );
+            assert.strictEqual(syncCalls, 0, "Foreign tenant must NOT invoke syncQueuePresence");
+            assert.strictEqual(foreignSync.out.body.skipped, true);
+            assert.strictEqual(foreignSync.out.body.reason, "tenant_mismatch");
+
+            const foreignPause = mockRes();
+            await pbxController.queuePause(
+                { body: { tenant: "sigcrm_clinmeydsa", extension: "150", paused: true }, headers: {} },
+                foreignPause,
+                (e) => { throw e; }
+            );
+            assert.strictEqual(pauseCalls, 0, "Foreign tenant must NOT invoke pauseQueueMember");
+            assert.strictEqual(foreignPause.out.body.reason, "tenant_mismatch");
+
+            const ownSync = mockRes();
+            await pbxController.syncQueuePresence(
+                { body: { tenant: "sigcrm_intelho", queue: "650", online_extensions: ["101", "150"], all_extensions: ["101", "150"] }, headers: {} },
+                ownSync,
+                (e) => { throw e; }
+            );
+            assert.strictEqual(syncCalls, 1, "Matching tenant must invoke syncQueuePresence");
+            assert.strictEqual(ownSync.out.body.ok, true);
+        } finally {
+            env.laravelTenantDatabase = origTenant;
+            pbxService.syncQueuePresence = origSyncPresence;
+        }
 
         console.log("PASS test-ari-prepause-before-redirect");
     } finally {

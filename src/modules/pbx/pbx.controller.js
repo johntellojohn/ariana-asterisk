@@ -1,4 +1,26 @@
+const env = require("../../config/env");
 const pbxService = require("./pbx.service");
+
+function resolveTenantMismatch(req) {
+    const configured = String(env.laravelTenantDatabase || "").trim().toLowerCase();
+    if (!configured) {
+        return null;
+    }
+
+    const incoming = String(
+        req.body?.tenant ||
+        req.body?.tenant_database ||
+        req.body?.tenantDatabase ||
+        req.headers?.["x-tenant-database"] ||
+        ""
+    ).trim().toLowerCase();
+
+    if (!incoming || incoming === configured) {
+        return null;
+    }
+
+    return { configured, incoming };
+}
 
 function health(req, res) {
     res.json({
@@ -155,6 +177,26 @@ async function originateDirect(req, res, next) {
 
 async function queuePause(req, res, next) {
     try {
+        const mismatch = resolveTenantMismatch(req);
+        if (mismatch) {
+            console.warn("[pbx:queue] ignoring queue pause from foreign tenant", {
+                extension: req.body.extension || null,
+                incomingTenant: mismatch.incoming,
+                configuredTenant: mismatch.configured,
+            });
+            return res.json({
+                ok: true,
+                skipped: true,
+                reason: "tenant_mismatch",
+                data: {
+                    skipped: true,
+                    reason: "tenant_mismatch",
+                    configuredTenant: mismatch.configured,
+                    incomingTenant: mismatch.incoming,
+                },
+            });
+        }
+
         const response = await pbxService.pauseQueueMember({
             extension: req.body.extension,
             paused: req.body.paused !== false,
@@ -187,6 +229,25 @@ async function queueStatus(req, res, next) {
 
 async function syncQueuePresence(req, res, next) {
     try {
+        const mismatch = resolveTenantMismatch(req);
+        if (mismatch) {
+            console.warn("[pbx:queue] ignoring sync-presence from foreign tenant", {
+                incomingTenant: mismatch.incoming,
+                configuredTenant: mismatch.configured,
+            });
+            return res.json({
+                ok: true,
+                skipped: true,
+                reason: "tenant_mismatch",
+                data: {
+                    skipped: true,
+                    reason: "tenant_mismatch",
+                    configuredTenant: mismatch.configured,
+                    incomingTenant: mismatch.incoming,
+                },
+            });
+        }
+
         const response = await pbxService.syncQueuePresence({
             online_extensions: req.body.online_extensions || req.body.onlineExtensions,
             all_extensions: req.body.all_extensions || req.body.allExtensions,
