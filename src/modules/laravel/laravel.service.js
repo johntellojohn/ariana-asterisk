@@ -67,11 +67,13 @@ async function sendTrunkCallEvent(payload, options = {}) {
             body.uniqueid ||
             null;
         const dedupeKey = options && options.dedupeKey ? String(options.dedupeKey) : null;
+        const lane = options && options.lane ? String(options.lane) : null;
         const result = webhookDispatcher.enqueue({
             path: targetPath,
             payload: body,
             linkedid,
             dedupeKey,
+            lane,
         });
         return {
             skipped: false,

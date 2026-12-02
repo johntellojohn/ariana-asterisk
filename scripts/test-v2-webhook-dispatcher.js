@@ -253,6 +253,178 @@ async function run() {
         assert.strictEqual(auditRows[0].queue, "650");
         assert.strictEqual(auditRows[0].agentExtension, "101");
 
+        // 5. Failing/timing-out background recording NEVER blocks realtime calls & dead-letters at cap
+        const laneDir = path.join(tempDir, "lane-isolation");
+        const laneDispatcher = new WebhookDispatcherService();
+        const deliveredRealtime = [];
+        let recordingAttempts = 0;
+
+        await laneDispatcher.init({
+            dataDir: laneDir,
+            maxConcurrency: 4,
+            maxBackgroundAttempts: 2,
+            itemBackoffBaseMs: 30,
+            getTargetConfig: () => ({
+                enabled: true,
+                baseUrl: "http://eva.local",
+                token: "tok-123",
+                tenantDatabase: "sigcrm_test",
+                timeoutMs: 2000,
+            }),
+            sender: async (_url, body) => {
+                if (body.event === "recording" || body.source === "ariana-asterisk-recording") {
+                    recordingAttempts += 1;
+                    throw new Error("timeout of 15000ms exceeded");
+                }
+                deliveredRealtime.push(`${body.linkedid}:${body.event_type}`);
+                return { status: 200, data: { ok: true } };
+            },
+        });
+
+        // Enqueue a heavy recording first (same linkedid as a live HANGUP + followed by new live RINGING)
+        const recQueued = laneDispatcher.enqueue({
+            linkedid: "call-long-98s",
+            payload: {
+                source: "ariana-asterisk-recording",
+                event: "recording",
+                linkedid: "call-long-98s",
+                recording: { size_bytes: 3145068, duration_seconds: 98 },
+            },
+        });
+        assert.strictEqual(recQueued.lane, "background");
+
+        laneDispatcher.enqueue({
+            linkedid: "call-long-98s",
+            dedupeKey: "HANGUP:call-long-98s",
+            payload: { linkedid: "call-long-98s", event_type: "HANGUP", is_terminal_event: true },
+        });
+        laneDispatcher.enqueue({
+            linkedid: "call-next-live",
+            dedupeKey: "RINGING:call-next-live",
+            payload: { linkedid: "call-next-live", event_type: "RINGING" },
+        });
+
+        await laneDispatcher.flush();
+        assert.strictEqual(laneDispatcher.getStats().online, true, "Background failure must not mark dispatcher offline");
+        assert.deepStrictEqual(deliveredRealtime, ["call-long-98s:HANGUP", "call-next-live:RINGING"]);
+        assert.strictEqual(recordingAttempts, 1, "Background item should only try once per cycle");
+        assert.strictEqual(laneDispatcher.getStats().realtimePendingCount, 0);
+        assert.strictEqual(laneDispatcher.getStats().backgroundPendingCount, 1);
+
+        // Wait for per-item backoff so 2nd attempt hits maxBackgroundAttempts=2 and dead-letters cleanly
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        await laneDispatcher.flush();
+        assert.strictEqual(recordingAttempts, 2);
+        assert.strictEqual(laneDispatcher.getStats().pendingCount, 0);
+        assert.strictEqual(laneDispatcher.getStats().deadLetterCount, 1);
+        assert.strictEqual(laneDispatcher.getStats().online, true);
+        laneDispatcher.stop();
+
+        // 6. Poison-pill HTTP 500 on one realtime call does NOT starve other healthy realtime calls
+        const poisonDir = path.join(tempDir, "poison-pill");
+        const poisonDispatcher = new WebhookDispatcherService();
+        const healthyDelivered = [];
+
+        await poisonDispatcher.init({
+            dataDir: poisonDir,
+            maxConcurrency: 4,
+            maxRealtimeHttpErrorAttempts: 3,
+            itemBackoffBaseMs: 25,
+            getTargetConfig: () => ({
+                enabled: true,
+                baseUrl: "http://eva.local",
+                token: "tok-123",
+                tenantDatabase: "sigcrm_test",
+                timeoutMs: 2000,
+            }),
+            sender: async (_url, body) => {
+                if (body.linkedid === "call-poison-500") {
+                    const err = new Error("Request failed with status code 500");
+                    err.response = { status: 500, data: { message: "Server Error" } };
+                    throw err;
+                }
+                healthyDelivered.push(body.linkedid);
+                return { status: 200, data: { ok: true } };
+            },
+        });
+
+        poisonDispatcher.enqueue({
+            linkedid: "call-poison-500",
+            payload: { linkedid: "call-poison-500", event_type: "RINGING" },
+        });
+        poisonDispatcher.enqueue({
+            linkedid: "call-healthy-1",
+            payload: { linkedid: "call-healthy-1", event_type: "RINGING" },
+        });
+
+        await poisonDispatcher.flush();
+        assert.deepStrictEqual(healthyDelivered, ["call-healthy-1"]);
+        assert.strictEqual(poisonDispatcher.getStats().deadLetterCount, 1);
+        assert.strictEqual(poisonDispatcher.getStats().pendingCount, 0);
+        assert.strictEqual(poisonDispatcher.getStats().online, true);
+        poisonDispatcher.stop();
+
+        // 7. Legacy outbox.json stuck with attempts=39 recording migrates to background lane on loadFromDisk
+        const legacyDir = path.join(tempDir, "legacy-migration");
+        await fs.mkdir(legacyDir, { recursive: true });
+        await fs.writeFile(
+            path.join(legacyDir, "outbox.json"),
+            JSON.stringify({
+                version: 1,
+                savedAt: new Date().toISOString(),
+                items: [
+                    {
+                        id: "legacy-stuck-rec",
+                        queueKey: "1796219476.8927",
+                        dedupeKey: null,
+                        path: "/api/trunk-calls/events",
+                        occurredAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+                        createdAtMs: Date.now() - 20 * 60 * 1000,
+                        attempts: 39,
+                        terminal: false,
+                        payload: {
+                            source: "ariana-asterisk-recording",
+                            event: "recording",
+                            linkedid: "1796219476.8927",
+                        },
+                    },
+                ],
+            }),
+            "utf8"
+        );
+
+        const migratedDelivered = [];
+        const migratedDispatcher = new WebhookDispatcherService();
+        await migratedDispatcher.init({
+            dataDir: legacyDir,
+            maxBackgroundAttempts: 12,
+            getTargetConfig: () => ({
+                enabled: true,
+                baseUrl: "http://eva.local",
+                token: "tok-123",
+                tenantDatabase: "sigcrm_test",
+                timeoutMs: 2000,
+            }),
+            sender: async (_url, body) => {
+                if (body.event === "recording") {
+                    throw new Error("timeout of 15000ms exceeded");
+                }
+                migratedDelivered.push(body.linkedid);
+                return { status: 200, data: { ok: true } };
+            },
+        });
+
+        migratedDispatcher.enqueue({
+            linkedid: "call-after-restart",
+            payload: { linkedid: "call-after-restart", event_type: "RINGING" },
+        });
+        await migratedDispatcher.flush();
+        assert.deepStrictEqual(migratedDelivered, ["call-after-restart"]);
+        assert.strictEqual(migratedDispatcher.getStats().online, true);
+        assert.strictEqual(migratedDispatcher.getStats().pendingCount, 0);
+        assert.strictEqual(migratedDispatcher.getStats().deadLetterCount, 1);
+        migratedDispatcher.stop();
+
         console.log("v2 webhook-dispatcher & audit-log tests passed");
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
