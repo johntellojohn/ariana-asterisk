@@ -207,9 +207,42 @@ async function run() {
             });
             assert.strictEqual(prep.sourceExtensionReleased, "150");
             assert.strictEqual(prep.sourceUnpaused, true);
+            assert.strictEqual(fakeSession.activeAgentId, "2", "prepareAgentTransfer hands activeAgentId to target");
+            assert.strictEqual(fakeSession.transferPending, true, "prepareAgentTransfer marks transferPending");
             assert.strictEqual(pbxService.isExtensionBusyLocally("150"), false, "150 must NOT be busy after transfer prepare");
             assert.strictEqual(closedSockets.length, 1);
             assert.strictEqual(closedSockets[0].reason, "agent_transferred");
+
+            // 4a-bis. Neither source agent (97) nor target agent (2) picking up another queue call WS
+            // may kill the transferred call waiting for pickup (transferPending: true).
+            const nextCallSession = {
+                id: "ms-next-call-target",
+                linkedid: "1796149186.4199",
+                owner: "agent",
+                status: "ready",
+                activeAgentId: null,
+                pausedAgentExtension: "101",
+                pausedQueue: "650",
+                wsKey: "key-next-2",
+                agentWs: null,
+                ariClient: { ariRequest: async () => ({}) },
+            };
+            ariMediaService.__test.registerMediaSession(nextCallSession);
+            const dummyWs = {
+                readyState: 1,
+                send() {},
+                on() {},
+                close() { this.readyState = 3; },
+            };
+            const attached = ariMediaService.attachAgentWebSocket("1796149186.4199", dummyWs, {
+                key: "key-next-2",
+                agentId: "2",
+                codec: "ulaw",
+            });
+            assert.strictEqual(attached, true);
+            await new Promise((r) => setTimeout(r, 15));
+            assert.strictEqual(fakeSession.status, "agent_waiting", "Transferred call must stay alive when target agent answers another queue call first");
+            await ariMediaService.closeMediaSession("ms-next-call-target", "test_cleanup", { skipUnpause: true });
 
             // 4b. Target agent (101) takes over existing session -> pauses 101 and updates pausedAgentExtension
             const tookOver = await ariMediaService.startMediaSessionByLinkedId("1796149186.4119", {

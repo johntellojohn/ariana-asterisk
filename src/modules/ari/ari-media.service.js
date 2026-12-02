@@ -914,6 +914,7 @@ async function prepareAgentTransfer(idOrLinkedid, options = {}) {
     const toExt = String(options.toExtension || options.to_extension || "").trim() || null;
 
     session.pausedAgentExtension = null;
+    session.activeAgentId = null;
     session.status = "agent_waiting";
     session.transferPending = true;
     session.transferTargetAgentId = toAgentId ? String(toAgentId) : null;
@@ -1231,7 +1232,12 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
     const agentId = options.agentId ? String(options.agentId) : null;
     if (agentId) {
         for (const [id, otherSession] of mediaSessionsById.entries()) {
-            if (otherSession !== session && otherSession.status !== "closed" && String(otherSession.activeAgentId || "") === agentId) {
+            if (
+                otherSession !== session &&
+                otherSession.status !== "closed" &&
+                !otherSession.transferPending &&
+                String(otherSession.activeAgentId || "") === agentId
+            ) {
                 closeMediaSession(id, "agent_new_call_started").catch(() => {});
             }
         }
