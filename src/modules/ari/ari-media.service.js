@@ -591,6 +591,7 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
         mediaSession.status = "ready";
         mediaSession.updatedAt = new Date().toISOString();
         scheduleOrphanWsWatchdog(mediaSession);
+        scheduleMaxCallDurationWatchdog(mediaSession);
 
         if (!mediaSession.pausedAgentExtension && typeof pbxService.pauseQueueMember === "function") {
             const call = typeof pbxService.getCallByLinkedId === "function" ? pbxService.getCallByLinkedId(targetLinkedid) : null;
@@ -824,6 +825,53 @@ function clearDisconnectWsWatchdog(session) {
     }
 }
 
+function clearMaxCallDurationWatchdog(session) {
+    if (session && session.maxDurationTimer) {
+        clearTimeout(session.maxDurationTimer);
+        session.maxDurationTimer = null;
+    }
+}
+
+function scheduleMaxCallDurationWatchdog(session) {
+    clearMaxCallDurationWatchdog(session);
+
+    const timeoutMs = Number(env.ariMediaMaxCallDurationMs || 0);
+    if (!session || session.status === "closed" || timeoutMs <= 0) {
+        return;
+    }
+
+    session.maxDurationTimer = setTimeout(() => {
+        session.maxDurationTimer = null;
+
+        if (session.status === "closed") {
+            return;
+        }
+
+        console.warn("[ari:media] closing media session after max call duration exceeded", {
+            linkedid: session.linkedid,
+            sessionId: session.id,
+            owner: session.owner,
+            timeoutMs,
+            pausedAgentExtension: session.pausedAgentExtension || null,
+        });
+
+        closeMediaSession(session.id, "max_call_duration_exceeded", {
+            hangupChannel: true,
+            unpauseImmediate: true,
+            unpauseReason: "max_call_duration_exceeded",
+        }).catch((error) => {
+            console.warn("[ari:media] max duration media session close failed", {
+                linkedid: session.linkedid,
+                message: error.message,
+            });
+        });
+    }, timeoutMs);
+
+    if (typeof session.maxDurationTimer.unref === "function") {
+        session.maxDurationTimer.unref();
+    }
+}
+
 function isExtensionInOtherOpenMediaSession(extension, excludeSession = null) {
     const clean = String(extension || "").trim();
     if (!clean) return false;
@@ -1020,6 +1068,7 @@ async function closeMediaSession(idOrLinkedid, reason = "closed", options = {}) 
 
     clearOrphanWsWatchdog(session);
     clearDisconnectWsWatchdog(session);
+    clearMaxCallDurationWatchdog(session);
 
     if (typeof pbxService.setCallAnsweredExtension === "function") {
         pbxService.setCallAnsweredExtension(session.linkedid, null);
@@ -2308,5 +2357,6 @@ module.exports = {
         trackHumanDisconnectTone,
         closeAfterHumanDisconnectTone,
         notifyHumanDisconnectToneEnded,
+        scheduleMaxCallDurationWatchdog,
     },
 };

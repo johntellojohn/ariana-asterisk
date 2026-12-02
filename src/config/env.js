@@ -222,6 +222,7 @@ const env = {
     ariExternalMediaMaxQueueMs: toNumber(process.env.ARI_EXTERNAL_MEDIA_MAX_QUEUE_MS, 320),
     ariMediaOrphanWsTimeoutMs: toNumber(process.env.ARI_MEDIA_ORPHAN_WS_TIMEOUT_MS, 25000),
     ariMediaDisconnectTimeoutMs: toNumber(process.env.ARI_MEDIA_DISCONNECT_TIMEOUT_MS, 90000),
+    ariMediaMaxCallDurationMs: toNumber(process.env.ARI_MEDIA_MAX_CALL_DURATION_MS, 2 * 60 * 60 * 1000),
     ariMediaAutoUnpauseDelayMs: toNumber(
         process.env.ARI_MEDIA_AUTO_UNPAUSE_DELAY_MS,
         nodeEnv === "test" ? 0 : 1500

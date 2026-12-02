@@ -300,6 +300,55 @@ async function run() {
             ]);
             await ariMediaService.closeMediaSession("ms-transfer-2", "test_cleanup", { unpauseImmediate: true });
             ariMediaService.__test.resetMediaSessions();
+
+            // 5. Verify max call duration hard ceiling closes active connected session & unpauses agent
+            const origMaxDuration = env.ariMediaMaxCallDurationMs;
+            const maxDurEvents = [];
+            try {
+                env.ariMediaMaxCallDurationMs = 50;
+                pbxService.pauseQueueMember = async (opts) => {
+                    maxDurEvents.push(`${opts.extension}:${opts.paused}:${opts.reason}`);
+                    return { extension: opts.extension, paused: Boolean(opts.paused), skipped: false, results: [{ ok: true }] };
+                };
+                const longSession = {
+                    id: "ms-max-dur-1",
+                    linkedid: "1796149186.9999",
+                    owner: "agent",
+                    status: "ready",
+                    activeAgentId: "97",
+                    pausedAgentExtension: "150",
+                    pausedQueue: "650",
+                    wsKey: "key-max-dur",
+                    agentWs: null,
+                    ariClient: { ariRequest: async () => ({}) },
+                };
+                ariMediaService.__test.registerMediaSession(longSession);
+                ariMediaService.__test.scheduleMaxCallDurationWatchdog(longSession);
+
+                // Attaching active WS must NOT disarm the hard max-duration watchdog
+                const activeWs = {
+                    readyState: 1,
+                    send() {},
+                    on() {},
+                    close() { this.readyState = 3; },
+                };
+                assert.strictEqual(
+                    ariMediaService.attachAgentWebSocket("1796149186.9999", activeWs, {
+                        key: "key-max-dur",
+                        agentId: "97",
+                        codec: "ulaw",
+                    }),
+                    true
+                );
+
+                await new Promise((r) => setTimeout(r, 110));
+                assert.strictEqual(longSession.status, "closed", "Max duration watchdog must close session even with active WS");
+                assert.strictEqual(longSession.closeReason, "max_call_duration_exceeded");
+                assert.deepStrictEqual(maxDurEvents, ["150:false:max_call_duration_exceeded"]);
+                ariMediaService.__test.resetMediaSessions();
+            } finally {
+                env.ariMediaMaxCallDurationMs = origMaxDuration;
+            }
         } finally {
             env.ariMediaDisconnectTimeoutMs = origDisconnectTimeout;
             env.ariMediaAutoUnpauseDelayMs = origAutoUnpauseDelay;
