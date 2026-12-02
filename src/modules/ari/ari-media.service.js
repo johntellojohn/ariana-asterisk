@@ -281,7 +281,7 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
                 }
 
                 if (typeof pbxService.pauseQueueMember === "function") {
-                    await pbxService.pauseQueueMember({
+                    const targetPauseResult = await pbxService.pauseQueueMember({
                         extension: incomingExt,
                         paused: true,
                         reason: "in_call",
@@ -292,7 +292,17 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
                             incomingExt,
                             error: err.message,
                         });
+                        return null;
                     });
+
+                    existing.agentPaused = Boolean(
+                        targetPauseResult &&
+                        (
+                            targetPauseResult.ok ||
+                            targetPauseResult.skipped ||
+                            targetPauseResult.results?.some((r) => r.ok)
+                        )
+                    );
 
                     if (prevExt && !isExtensionInOtherOpenMediaSession(prevExt, existing)) {
                         await pbxService.pauseQueueMember({
@@ -373,6 +383,7 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
     const preAgentExt = resolveAgentExtensionForSession(prePbxCall, options);
     const preAgentQueue = String(prePbxCall?.queue || options.queue || "650").trim() || "650";
     let prePausedHere = false;
+    let prePausedConfirmed = false;
     let prePausedTracked = false;
 
     if (preAgentExt && typeof pbxService.pauseQueueMember === "function") {
@@ -388,6 +399,14 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
             prePausedHere = Boolean(
                 !pauseResult?.skipped &&
                 (pauseResult?.ok || pauseResult?.results?.some((r) => r.ok && !r.skipped))
+            );
+            prePausedConfirmed = Boolean(
+                pauseResult &&
+                (
+                    pauseResult.ok ||
+                    pauseResult.skipped ||
+                    pauseResult.results?.some((r) => r.ok)
+                )
             );
             console.log("[ari:media] agent paused in queue before Stasis redirect", {
                 agentExt: preAgentExt,
@@ -545,6 +564,7 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
     if (preAgentExt) {
         mediaSession.pausedAgentExtension = preAgentExt;
         mediaSession.pausedQueue = preAgentQueue;
+        mediaSession.agentPaused = prePausedConfirmed;
     }
     mediaSessionsById.set(mediaSession.id, mediaSession);
     releaseStartingExtCount();
@@ -2125,6 +2145,7 @@ function snapshotMediaSession(session) {
         hasAgentWebSocket: Boolean(session.agentWs && session.agentWs.readyState === 1),
         agentCodec: session.agentCodec || "pcm48",
         primaryChannelHungUp: Boolean(session.primaryChannelHungUp),
+        agentPaused: Boolean(session.agentPaused),
         agentUnpaused: Boolean(session.agentUnpaused),
         format: env.ariExternalMediaFormat,
         lastError: session.lastError,

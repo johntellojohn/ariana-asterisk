@@ -219,6 +219,7 @@ async function run() {
                 queue: "650",
             });
             assert.strictEqual(tookOver.pausedAgentExtension, "101");
+            assert.strictEqual(tookOver.agentPaused, true, "Transfer pickup must report agentPaused: true");
             assert.strictEqual(pbxService.isExtensionBusyLocally("101"), true, "101 must be busy after taking over transfer");
             assert.strictEqual(pbxService.isExtensionBusyLocally("150"), false, "150 must remain free");
 
@@ -259,6 +260,7 @@ async function run() {
                 queue: "650",
             });
             assert.strictEqual(swapped.pausedAgentExtension, "101");
+            assert.strictEqual(swapped.agentPaused, true, "Direct transfer handoff must report agentPaused: true");
             assert.deepStrictEqual(directEvents, [
                 "101:true:in_call",
                 "150:false:agent_transferred",
