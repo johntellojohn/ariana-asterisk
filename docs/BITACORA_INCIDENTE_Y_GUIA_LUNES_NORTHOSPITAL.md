@@ -45,6 +45,42 @@ Se aplicó y verificó en `DESKTOP-AAAVRUJ` (sin errores, y luego se validó `/a
 
 ---
 
+## 2.1. Avance y Certificación (01–02/12/2026 — Bloque 2, Grabaciones, Transferencias y Latencia COMPLETADOS ✅)
+
+Todas las mejoras estructurales de telefonía, ráfagas, grabaciones pesadas y transferencias quedaron implementadas, probadas con suites automatizadas y **certificadas en vivo** sobre `https://intelho.sigcrm.pro` + `192.168.12.48` + `192.168.12.49` (`Cola 650`, `Lizeth 101` y `Nadia 150`):
+
+### A. Estabilización de concurrencia, presencia multi-tenant y transferencias (`01/12/2026`)
+* **`eva` (`237167a03`, `94459c2be`) + `ariana-asterisk` (`d25178d`):**
+  1. **Bloque 2 (WebSocket Launcher v2):** erradicados toasts falsos al colgar/rechazar durante `CONNECTING`, doble toast en error de `acceptCall`, conflictos de rotación multi-agente y guarda de paquetes `<= 320 B` en `ulaw` previos a `audio_config`.
+  2. **Carrera WAN en `reject()`/`hangup()` y pre-pausa antes de Stasis (`45 ms`):** EVA persiste el cierre antes del viaje HTTP y el gateway pausa al asesor en Cola `650` *antes* de redirigir a Stasis/ARI (evita llamadas fantasma que retenían la extensión `20 s`).
+  3. **Aislamiento multi-tenant:** `pbx.controller` ignora `sync-presence` y `queue/pause` de tenants ajenos (`tenant_mismatch`), evitando sobrescrituras `paused:offline_eva`.
+  4. **Circuit breaker tolerante (`VoiceGatewayService`):** reemplazado el bloqueo instantáneo de 10 min por umbral de 3 fallos consecutivos (`60 s`) + cooldown `20 s`.
+  5. **Transferencias ARI + Watchdog `90 s`:** nuevo endpoint `POST /api/ari/calls/:linkedid/media-session/transfer`, liberación inmediata de extensión origen, bloqueo de asesores ocupados (`En llamada`), auto-cierre del modal en `render()` (evita reapertura por Echo) y watchdog `ARI_MEDIA_DISCONNECT_TIMEOUT_MS=90000` contra sesiones abandonadas.
+  6. **Validado en vivo (`01/12`):** ráfagas `40 0.5` y `20 0.5` con `0` errores, `activeSessions: 0`, `0 active channels`.
+
+### B. Hallazgos críticos de Ronda 1 y Ronda 2 + Optimización (`02/12/2026`)
+1. **Aislamiento de carriles `realtime` vs `background` + anti-poison-pill (`ariana-asterisk` `5095ab5`):**
+   - *Problema detectado en Ronda 1:* una grabación de `98 s` (`3.14 MB`) excedió el timeout de `15 s` y trabó `webhook-dispatcher.service.js` en `offlineHalted = true` (`attempts: 39`), congelando todos los webhooks de llamadas nuevas pese a tener heartbeats `200 OK` en `321 ms`.
+   - *Solución:* carriles separados (`realtime` prioritario vs `background` para `recording`), backoff individual (`nextAttemptAtMs`), tope `dead_letter` (`12` intentos), migración automática de `outbox.json` antiguos en `loadFromDisk()` y trazabilidad `console.warn`.
+2. **Respaldo asíncrono de grabaciones troncales en EVA (`eva` `9f01e676b`):**
+   - Creado `app/Jobs/BackupTrunkCallRecordingJob.php` (`tries = 3`, backoff `[15, 60, 180]`, multi-tenant vía `CentralDeviceSyncService::runOnDatabase`) y actualizado `TrunkCallEventController::storeRecording()` para guardar metadatos con idempotencia y responder **`200 OK` inmediato** (`374 ms` medido en vivo), respaldando el WAV a disco/S3 en segundo plano.
+3. **Filtro por extensión PBX y ordenamiento en transferencias (`eva` `9f01e676b`):**
+   - En `CallLauncherV2QueryService::transferTargets()` y `TrunkCallControlService::transferToAgent()`: en llamadas `trunk` (salvo `sip_bridge`) solo se listan y aceptan usuarios con `pbx_extension` configurada, ordenados **Libres En línea ➔ Libres otros estados ➔ En llamada** con desempate numérico por extensión (`101 < 105 < 150 < 1001`). En `CallCenterLauncherV2Component` y Blade se evita preseleccionar ocupados y se deshabilita **Confirmar transferencia** si no hay destino libre.
+4. **Recorte de `~1 s` al contestar + blindaje visual del botón `Contestar` (`ariana-asterisk` `871134a` + `eva` `6b44a8972`):**
+   - `ari-media.service.js` confirma `agentPaused: true` en `/media-session`; `VoiceGatewayService` + `TrunkCallControlService::answerWithAriMedia()` omiten el 2do viaje WAN redundante (`POST /api/pbx/queue/pause`) que añadía `~1.0 s` antes de entregar `ws_url`.
+   - `launcher-v2.js`, `call-center-launcher-v2.css` y Blade incorporan `wire:key` estable por llamada y estado inmediato **`Conectando…`** con spinner y `disabled` (Modo Claro + Oscuro).
+5. **Protección de transferencias pendientes bajo ráfaga (`ariana-asterisk` `3c4f59a`):**
+   - *Problema detectado en Ronda 2 (`20 0.5`):* si el asesor destino abría WebSocket de otra llamada antes de tomar una transferencia pendiente, `attachAgentWebSocket()` cerraba la sesión transferida (`agent_new_call_started`) causando un `404` en el primer intento.
+   - *Solución:* limpieza explícita de `activeAgentId` en `prepareAgentTransfer()` y guarda `!otherSession.transferPending` en `attachAgentWebSocket()`.
+
+### C. Evidencia de Certificación en Vivo (`02/12/2026`)
+* **Suites automatizadas:** `ariana-asterisk` `check-js.js` + `14/14` scripts Node PASS; `eva` Vitest `5/5`, `vite build` OK, Pint PASS, PHPUnit `CallCenterLauncherV2Test` + `TrunkSingleCallWorkflowTest` (`45/45`, `374 assertions`) y `TrunkCallEventControllerTest` (`5/5`, `63 assertions`).
+* **Ronda 1 certificada:** doble transferencia `101 ➔ 150 ➔ 101` (`2–57 ms`), modal solo extensiones PBX, grabación entregada `200 OK` en **`374 ms`**, llamada larga de **`01:45` (> 3.3 MB)** seguida a los `5 s` por nueva llamada entrando instantáneamente a Nadia (`Pendientes: 0`).
+* **Ronda 2 certificada (`/root/simular_rafaga.sh 20 0.5` con múltiples transferencias en caliente):** cero `/queue/pause` redundantes al contestar, `Pendientes: 0`, `activeSessions: 0`, `activeCallsCount: 0`, Issabel `0 active channels` / `0 active calls`.
+* **Watchdog de transferencia abandonada (`90 s`) certificado:** `16:30:04.558Z` transferida Lizeth ➔ Nadia ➔ sin contestar ➔ **`16:31:34.564Z`** (`90.006 s` exactos) cierre automático `[ari:media] closing abandoned media session after agent websocket disconnect`, `Pendientes: 0`, ambas extensiones `Not in use` y `0 active channels`.
+
+---
+
 ## 3. Qué Pasó en el Incidente del Viernes 27/11 (Evidencia Forense)
 
 ### Causa raíz confirmada
@@ -107,7 +143,7 @@ Ejecuta estos 3 comandos en `C:\Users\PC>`:
 
 ---
 
-### Bloque 2 — Evidenciar y corregir el toast rojo de WebSocket en EVA (15–20 minutos)
+### Bloque 2 — Evidenciar y corregir el toast rojo de WebSocket en EVA ✅ *(COMPLETADO Y CERTIFICADO 01–02/12/2026 — ver Sección 2.1)*
 
 #### Qué ya está descubierto y reproducido localmente
 Durante la ráfaga de `40 0.5` salió un **toast rojo de WebSocket en Lizeth (`101`)**. En auditoría de código en EVA se identificaron **4 bugs reales de concurrencia** (el #1 ya fue reproducido determinísticamente en Node contra `trunk-audio.js` sin modificar: al colgar a los `74 ms` mientras el WS está en `CONNECTING`, a los `6023 ms` dispara `"Tiempo agotado conectando audio WebSocket."`):
@@ -258,7 +294,7 @@ Seguir el detalle completo en [INSTRUCTIVO_ISSABEL_HOSPITAL_FASE5_Y_6.md](./INST
 1. **Issabel 5 GUI (`https://192.168.12.49`):**
    - Revisar `Reports ➔ CDR Reports` (verificar registros `ANSWERED` limpios).
    - Cambiar Cola `650` `Max Wait Time` de `Unlimited` ➔ **`5 minutes`**.
-   - Probar **1 transferencia (`101 ➔ 150`)** y **1 llamada saliente**.
+   - ~~Probar **1 transferencia (`101 ➔ 150`)**~~ ✅ *(Certificado 02/12: doble cadena `101 ➔ 150 ➔ 101`, ráfaga `20 0.5` con transferencias en caliente y watchdog `90 s`)* y probar **1 llamada saliente** (con troncal activa).
 2. **Troncal PJSIP al Hospital (`800 ➔ 192.168.10.241:5060`):**
    - Crear visualmente en Issabel 5 (`PBX ➔ Trunks`, `Inbound Routes`, `Outbound Routes`) **sin tocar `192.168.10.241`**.
    - Validar `Registered`, CallerID real, llamada `> 2 min` y `3–5` llamadas simultáneas.
