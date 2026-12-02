@@ -81,6 +81,21 @@ Todas las mejoras estructurales de telefonía, ráfagas, grabaciones pesadas y t
 
 ---
 
+## 2.2. Trayecto Oficial de Cierre (`5A ➔ 5B ➔ 5C ➔ 5D ➔ 5E ➔ 6`) — Seguir a Rajatabla
+
+> **Regla de avance:** cerrar y validar cada sub-fase contra su criterio de aprobación antes de iniciar la siguiente (sin abrir frentes nuevos).
+
+| Estado | Fase | Qué se hace | Criterio obligatorio de aprobación |
+| :---: | :--- | :--- | :--- |
+| `[ ]` | **Fase 5A** | **Cierre Issabel 5 + Voz real MicroSIP + Tope anti-zombis (`2 h`)** | `Max Wait Time = 5 min` en Cola `650`, `CDR Reports` limpio, límite duro anti-llamadas eternas (`2 h` en Asterisk + limpieza EVA), y **3 llamadas habladas con MicroSIP** (normal, transferencia hablando `101 ➔ 150`, colgar desde MicroSIP) con audio claro y grabación reproducible en Bitácora. |
+| `[ ]` | **Fase 5B** | **Infraestructura Física y VMs (`DESKTOP-AAAVRUJ`)** | Validar con CMD enlace **`1 Gbps`** + `0` `Event ID 27` + UPS; bajar RAM `ubuntuserver24` (`9 ➔ 4 GB`), cambiar red `e1000 ➔ virtio-net`, configurar autoarranque headless de ambas VMs y watchdog de red en Ubuntu. |
+| `[ ]` | **Fase 5C** | **Monitor Forense de Red Anti-Sabotaje** | Sonda 3-puntos en `ariana-asterisk` (`LAN/Cable`, `Internet + Mbps`, `EVA AWS`) con acta offline + tabla histórica `trunk_gateway_incidents` en EVA + alerta de silencio (`> 3 min` sin heartbeat). Probado simulando corte y viendo el registro en `/admin` y EVA. |
+| `[ ]` | **Fase 5D** | **Activación Piloto en `sigcrm_clinmeydsa` (sin salir aún)** | Bandera piloto por usuario en EVA (solo 2 cuentas piloto ven Launcher v2), apuntar `192.168.12.48` a `sigcrm_clinmeydsa`, restaurar `sigcrm_intelho` a `sigcenter.ddns.net:366`, verificar workers/Redis en AWS y pasar **2 llamadas MicroSIP** directo dentro de `sigcrm_clinmeydsa`. |
+| `[ ]` | **Fase 5E** | **Troncal PJSIP `800 ➔ 192.168.10.241` + Prueba Real IVR** | Configurar troncal PJSIP `800` + rutas entrante/saliente en `192.168.12.49` *(sin tocar `.10.241`)*. Probar llamada real desde IVR/extensión de prueba (`> 2 min`, CallerID real, sin corte RTP en Sophos), `3–5` simultáneas y **1 llamada saliente real**. |
+| `[ ]` | **Fase 6** | **Piloto Supervisado y Pase a Producción (Cola `650`)** | Habilitar extensiones reales en `sigcrm_clinmeydsa`, piloto real `15–30 min`, pase oficial de tráfico (rollback `< 30 s`) y monitoreo `72 h` con Monitor Forense + Salud Gateway. |
+
+---
+
 ## 3. Qué Pasó en el Incidente del Viernes 27/11 (Evidencia Forense)
 
 ### Causa raíz confirmada
