@@ -4,6 +4,7 @@ const configStore = require("./modules/config/config-store.service");
 const adminAuth = require("./modules/admin/admin-auth.service");
 const auditLog = require("./modules/audit/audit-log.service");
 const heartbeatService = require("./modules/audit/heartbeat.service");
+const networkMonitor = require("./modules/audit/network-monitor.service");
 const webhookDispatcher = require("./modules/laravel/webhook-dispatcher.service");
 const ariService = require("./modules/ari/ari.service");
 const ariBridgeService = require("./modules/ari/ari-bridge.service");
@@ -41,6 +42,49 @@ async function bootstrap() {
             timeoutMs: env.laravelCallbackTimeoutMs,
         }),
     });
+    let transitionHeartbeatTimer = null;
+    await networkMonitor.init({
+        dataDir: env.dataDir,
+        retentionDays: env.auditRetentionDays,
+        auditLogger: auditLog,
+        getConfig: () => ({
+            enabled: Boolean(env.netMonitorEnabled),
+            intervalMs: env.netMonitorIntervalMs,
+            bandwidthEnabled: Boolean(env.netMonitorBandwidthEnabled),
+            bandwidthIntervalMs: env.netMonitorBandwidthIntervalMs,
+            bandwidthUrl: env.netMonitorBandwidthUrl,
+            minBandwidthMbps: env.netMonitorMinBandwidthMbps,
+            highLatencyMs: env.netMonitorHighLatencyMs,
+            failureThreshold: env.netMonitorFailureThreshold,
+            rebootGapThresholdMs: env.netMonitorRebootGapMs,
+            lanHost: env.netMonitorLanHost,
+            lanPort: env.netMonitorLanPort,
+            pbxAmiHost: env.pbxAmiHost,
+            pbxAmiPort: env.pbxAmiPort,
+            ariBaseUrl: env.ariBaseUrl,
+            laravelApiUrl: env.laravelApiUrl,
+            wanTargets: env.netMonitorWanTargets,
+        }),
+        getSubsystemStatus: () => {
+            const pbxStatus = pbxService.getStatus();
+            const ariStatus = ariService.getStatus();
+            return {
+                amiConfigured: configStore.isAmiReady(),
+                amiConnected: Boolean(pbxStatus.connected),
+                ariConfigured: configStore.isAriReady(),
+                ariConnected: Boolean(ariStatus.connected),
+                heartbeat: heartbeatService.getStatus(),
+            };
+        },
+        onTransition: () => {
+            if (transitionHeartbeatTimer) return;
+            transitionHeartbeatTimer = setTimeout(() => {
+                transitionHeartbeatTimer = null;
+                heartbeatService.sendOnce().catch(() => {});
+            }, 3000);
+            transitionHeartbeatTimer.unref?.();
+        },
+    });
     await heartbeatService.init({
         dataDir: env.dataDir,
         getTargetConfig: () => ({
@@ -51,6 +95,14 @@ async function bootstrap() {
             tenantDatabase: env.laravelTenantDatabase,
             timeoutMs: Math.min(env.laravelCallbackTimeoutMs || 10000, 10000),
         }),
+        onResponse: (response, sentBody) => {
+            const acked = response?.data?.acked_incident_uids || response?.data?.data?.acked_incident_uids;
+            if (Array.isArray(acked) && acked.length > 0) {
+                networkMonitor.ackSyncedIncidents(acked);
+            } else if (Array.isArray(sentBody?.network_incidents) && sentBody.network_incidents.length > 0 && response?.data?.incidents_supported === true) {
+                networkMonitor.ackSyncedIncidents(sentBody.network_incidents.map((item) => item.incident_uid));
+            }
+        },
         collectPayload: () => {
             const pbxStatus = pbxService.getStatus();
             const ariStatus = ariService.getStatus();
@@ -62,7 +114,9 @@ async function bootstrap() {
                 configuredAnswerMode: env.pbxAnswerMode,
                 sipBridgeStatus: ariBridgeService.getStatus(),
             });
+            const pendingIncidents = networkMonitor.getPendingIncidentsForSync(25);
             return {
+                gateway_name: env.appName,
                 gateway_version: env.buildVersion,
                 uptime_seconds: Math.round(process.uptime()),
                 configured: configStore.isConfigured(),
@@ -82,6 +136,8 @@ async function bootstrap() {
                 supports_external_media: capabilities.supportsExternalMedia,
                 configured_answer_mode: capabilities.configuredAnswerMode,
                 effective_answer_mode: capabilities.effectiveAnswerMode,
+                network: networkMonitor.getSummary(),
+                network_incidents: pendingIncidents,
             };
         },
     });
@@ -120,6 +176,7 @@ async function bootstrap() {
 
     attachAriWebSocketServer(server);
     attachMobileWebSocketServer(server);
+    networkMonitor.start();
     heartbeatService.start(env.laravelHeartbeatIntervalMs);
 }
 
@@ -134,6 +191,7 @@ process.on("SIGINT", shutdown("SIGINT"));
 function shutdown(signal) {
     return () => {
         console.log(`${signal} received. Closing server...`);
+        networkMonitor.stop();
         heartbeatService.stop();
         webhookDispatcher.stop();
         auditLog.stop();

@@ -23,6 +23,7 @@ class HeartbeatService {
         this.timer = null;
         this.collectPayload = null;
         this.getTargetConfig = null;
+        this.onResponse = null;
         this.sender = null;
         this.recent = [];
         this.status = {
@@ -41,6 +42,7 @@ class HeartbeatService {
         this.filePath = path.join(this.dataDir, HEARTBEAT_FILE_NAME);
         this.collectPayload = options.collectPayload || (() => ({}));
         this.getTargetConfig = options.getTargetConfig || (() => ({}));
+        this.onResponse = typeof options.onResponse === "function" ? options.onResponse : null;
         this.sender = options.sender || ((url, body, headers, timeoutMs) =>
             axios.post(url, body, { headers, timeout: timeoutMs })
         );
@@ -121,7 +123,14 @@ class HeartbeatService {
             this.status.lastError = null;
 
             this.recordLocal({ ts: snapshot.sent_at, ok: true, latencyMs, httpStatus: this.status.lastHttpStatus });
-            return { ok: true, latencyMs, status: this.status.lastHttpStatus };
+            if (this.onResponse) {
+                try {
+                    this.onResponse(response, body);
+                } catch (_cbErr) {
+                    // non-fatal callback error
+                }
+            }
+            return { ok: true, latencyMs, status: this.status.lastHttpStatus, data: response?.data || null };
         } catch (error) {
             const latencyMs = Date.now() - startedAt;
             const httpStatus = error && error.response ? error.response.status : null;

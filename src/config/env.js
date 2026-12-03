@@ -87,6 +87,26 @@ const env = {
         process.env.LARAVEL_HEARTBEAT_INTERVAL_MS,
         60000
     ),
+    netMonitorEnabled: toBoolean(process.env.NET_MONITOR_ENABLED, true),
+    netMonitorIntervalMs: toNumber(process.env.NET_MONITOR_INTERVAL_MS, 20000),
+    netMonitorBandwidthEnabled: toBoolean(process.env.NET_MONITOR_BANDWIDTH_ENABLED, true),
+    netMonitorBandwidthIntervalMs: toNumber(
+        process.env.NET_MONITOR_BANDWIDTH_INTERVAL_MS,
+        15 * 60 * 1000
+    ),
+    netMonitorBandwidthUrl:
+        process.env.NET_MONITOR_BANDWIDTH_URL ||
+        "https://speed.cloudflare.com/__down?bytes=262144",
+    netMonitorMinBandwidthMbps: toNumber(process.env.NET_MONITOR_MIN_MBPS, 5),
+    netMonitorHighLatencyMs: toNumber(process.env.NET_MONITOR_HIGH_LATENCY_MS, 450),
+    netMonitorFailureThreshold: toNumber(process.env.NET_MONITOR_FAILURE_THRESHOLD, 2),
+    netMonitorRebootGapMs: toNumber(process.env.NET_MONITOR_REBOOT_GAP_MS, 90000),
+    netMonitorLanHost: process.env.NET_MONITOR_LAN_HOST || "",
+    netMonitorLanPort: toNumber(process.env.NET_MONITOR_LAN_PORT, 5038),
+    netMonitorWanTargets: toList(process.env.NET_MONITOR_WAN_TARGETS, [
+        "1.1.1.1:443",
+        "8.8.8.8:443",
+    ]),
     auditRetentionDays: toNumber(process.env.AUDIT_RETENTION_DAYS, 15),
     outboxMaxItems: toNumber(process.env.OUTBOX_MAX_ITEMS, 5000),
     outboxMaxConcurrency: Math.max(

@@ -129,6 +129,13 @@
     return d.toLocaleTimeString();
   }
 
+  function formatDateTime(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString();
+  }
+
   async function apiJson(url, options = {}) {
     const response = await fetch(url, {
       ...options,
@@ -335,6 +342,26 @@
           sub: data.heartbeat.lastLatencyMs ? `Latencia: ${data.heartbeat.lastLatencyMs}ms` : "Cada 60s",
           cls: data.heartbeat.evaReachable ? "pill-ok" : "pill-warn",
         },
+        {
+          label: "Monitor Red 3P",
+          value:
+            data.network?.overallStatus === "critical"
+              ? "Corte Activo"
+              : data.network?.overallStatus === "degraded"
+                ? "Degradado"
+                : data.network?.overallStatus === "healthy"
+                  ? "Saludable"
+                  : "Iniciando",
+          sub: `LAN: ${data.network?.lan?.ok === true ? `${data.network.lan.latencyMs ?? 0}ms` : data.network?.lan?.ok === false ? "OFF" : "-"} · WAN: ${data.network?.wan?.downloadMbps != null ? `${data.network.wan.downloadMbps} Mbps` : data.network?.wan?.ok === true ? `${data.network.wan.latencyMs ?? 0}ms` : data.network?.wan?.ok === false ? "OFF" : "-"}`,
+          cls:
+            data.network?.overallStatus === "critical"
+              ? "pill-fail"
+              : data.network?.overallStatus === "degraded"
+                ? "pill-warn"
+                : data.network?.overallStatus === "healthy"
+                  ? "pill-ok"
+                  : "pill-info",
+        },
       ];
 
       document.getElementById("kpi-grid").innerHTML = kpis
@@ -376,6 +403,8 @@
         `;
       }
 
+      renderNetworkForensicPanel(data.network || null);
+
       const callsBody = document.getElementById("calls-tbody");
       if (!data.calls || data.calls.length === 0) {
         callsBody.innerHTML = `<tr><td colspan="9" class="muted">Sin llamadas registradas aún.</td></tr>`;
@@ -407,6 +436,69 @@
     } catch (error) {
       console.error("[admin] overview failed", error);
     }
+  }
+
+  function renderNetworkForensicPanel(net) {
+    const strip = document.getElementById("network-forensic-strip");
+    const tbody = document.getElementById("network-incidents-tbody");
+    if (!strip || !tbody) return;
+
+    if (!net) {
+      strip.innerHTML = `<span class="muted">Monitor forense no inicializado.</span>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">Sin datos de red aún.</td></tr>`;
+      return;
+    }
+
+    const pointPill = (label, ok, detail) => {
+      const cls = ok === true ? "pill-ok" : ok === false ? "pill-fail" : "pill-info";
+      const txt = ok === true ? "OK" : ok === false ? "CAÍDO" : "SIN DATO";
+      return `<span class="pill ${cls}">${escapeHtml(label)}: ${txt}${detail ? ` (${escapeHtml(detail)})` : ""}</span>`;
+    };
+
+    const lanDetail = net.lan?.ok === true ? `${net.lan.latencyMs ?? 0}ms` : net.lan?.error || "";
+    const wanParts = [];
+    if (net.wan?.ok === true && net.wan.latencyMs != null) wanParts.push(`${net.wan.latencyMs}ms`);
+    if (net.wan?.downloadMbps != null) wanParts.push(`${net.wan.downloadMbps} Mbps`);
+    if (net.wan?.ok === false && net.wan.error) wanParts.push(net.wan.error);
+    const evaDetail = net.eva?.ok === true ? `${net.eva.latencyMs ?? 0}ms` : net.eva?.error || "";
+
+    strip.innerHTML = `
+      <div class="queue-strip-row">
+        ${pointPill("1. LAN PBX", net.lan?.ok, lanDetail)}
+        ${pointPill("2. Internet WAN", net.wan?.ok, wanParts.join(" · "))}
+        ${pointPill("3. EVA Cloud", net.eva?.ok, evaDetail)}
+        <span class="pill ${net.activeIncidentsCount > 0 ? "pill-fail" : "pill-ok"}">Activos: ${escapeHtml(net.activeIncidentsCount ?? 0)}</span>
+        <span class="pill ${net.pendingSyncCount > 0 ? "pill-warn" : "pill-info"}">Cola Sync EVA: ${escapeHtml(net.pendingSyncCount ?? 0)}</span>
+      </div>
+      <div class="muted">Última sonda: ${escapeHtml(formatDateTime(net.checkedAt))}${net.wan?.bandwidthCheckedAt ? ` · Último test Mbps: ${escapeHtml(formatDateTime(net.wan.bandwidthCheckedAt))}` : ""}</div>
+    `;
+
+    const incidents = Array.isArray(net.recentIncidents) ? net.recentIncidents : [];
+    if (incidents.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="muted">Sin cortes ni degradaciones registradas. Todo operando limpio.</td></tr>`;
+      return;
+    }
+
+    tbody.innerHTML = incidents
+      .slice(0, 15)
+      .map((item) => {
+        const isOpen = String(item.status || "").toLowerCase() === "open";
+        const badgeCls = isOpen ? "pill-fail" : item.severity === "critical" ? "pill-warn" : "pill-ok";
+        const statusText = isOpen ? "ABIERTO" : "RESUELTO";
+        const durText = isOpen
+          ? "En curso"
+          : formatDuration(item.durationSeconds ?? 0);
+        return `
+          <tr>
+            <td><span class="pill ${badgeCls}">${statusText}</span></td>
+            <td><strong>${escapeHtml(item.title || item.code)}</strong><div class="muted"><code>${escapeHtml(item.code)}</code></div></td>
+            <td>${escapeHtml(formatDateTime(item.startedAt))}</td>
+            <td>${item.endedAt ? escapeHtml(formatDateTime(item.endedAt)) : '<span class="muted">-</span>'}</td>
+            <td>${escapeHtml(durText)}</td>
+            <td class="wrap-cell">${escapeHtml(item.cause || "-")}</td>
+          </tr>`;
+      })
+      .join("");
   }
 
   async function loadAudit() {
@@ -640,6 +732,25 @@
   document.getElementById("auto-refresh-toggle").addEventListener("change", setupAutoRefresh);
   document.getElementById("refresh-queue-btn")?.addEventListener("click", () => {
     loadOverview({ refreshQueue: true });
+  });
+  document.getElementById("run-network-probe-btn")?.addEventListener("click", async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    const prevText = btn.textContent;
+    btn.textContent = "Midiendo...";
+    try {
+      const res = await apiJson("/admin/api/network/probe", {
+        method: "POST",
+        body: JSON.stringify({ includeBandwidth: true }),
+      });
+      renderNetworkForensicPanel(res.network || null);
+      loadOverview();
+    } catch (error) {
+      console.error("[admin] network probe failed", error);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
   });
   document.getElementById("flush-outbox-btn").addEventListener("click", async () => {
     await apiJson("/admin/api/outbox/flush", { method: "POST" });

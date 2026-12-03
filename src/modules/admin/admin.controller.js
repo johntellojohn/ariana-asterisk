@@ -5,6 +5,7 @@ const configStore = require("../config/config-store.service");
 const adminAuth = require("./admin-auth.service");
 const auditLog = require("../audit/audit-log.service");
 const heartbeatService = require("../audit/heartbeat.service");
+const networkMonitor = require("../audit/network-monitor.service");
 const webhookDispatcher = require("../laravel/webhook-dispatcher.service");
 const laravelService = require("../laravel/laravel.service");
 const pbxService = require("../pbx/pbx.service");
@@ -119,6 +120,30 @@ function renderAdminHtml() {
       </div>
       <div class="panel-card">
         <div class="panel-head">
+          <h2>Monitor Forense de Red &amp; Cortes (LAN · Internet/Mbps · EVA Cloud)</h2>
+          <div class="panel-actions">
+            <button id="run-network-probe-btn" class="btn btn-secondary btn-sm" type="button">Medir Red + Mbps Ahora</button>
+          </div>
+        </div>
+        <div id="network-forensic-strip" class="muted">Cargando estado de los 3 puntos de red...</div>
+        <div class="table-wrap network-incidents-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Estado</th>
+                <th>Diagnóstico / Tipo</th>
+                <th>Inicio</th>
+                <th>Fin</th>
+                <th>Duración</th>
+                <th>Detalle Forense</th>
+              </tr>
+            </thead>
+            <tbody id="network-incidents-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel-card">
+        <div class="panel-head">
           <h2>Llamadas Activas y Recientes (Tiempos: Espera vs Conversación)</h2>
           <div class="panel-actions">
             <button id="flush-outbox-btn" class="btn btn-secondary btn-sm" type="button">Drenar Outbox Offline</button>
@@ -158,6 +183,7 @@ function renderAdminHtml() {
             <option value="call">Llamadas</option>
             <option value="webhook">Webhooks EVA</option>
             <option value="queue">Presencia Cola</option>
+            <option value="network">Red / Cortes</option>
             <option value="config">Configuración</option>
             <option value="system">Sistema</option>
           </select>
@@ -478,6 +504,7 @@ async function getOverviewApi(req, res) {
         rtp: ariMediaService.getMediaStats(),
         outbox: webhookDispatcher.getStats(),
         heartbeat: heartbeatService.getStatus(),
+        network: networkMonitor.getOverview(20),
         queueSummary: {
             waitingCalls,
             ringingCalls,
@@ -534,6 +561,24 @@ async function flushOutboxApi(_req, res) {
     return res.json({
         ok: true,
         outbox: webhookDispatcher.getStats(),
+    });
+}
+
+function getNetworkIncidentsApi(req, res) {
+    const limit = Math.min(Math.max(Number(req.query?.limit) || 30, 1), 100);
+    return res.json({
+        ok: true,
+        network: networkMonitor.getOverview(limit),
+    });
+}
+
+async function runNetworkProbeApi(req, res) {
+    const includeBandwidth = req.body?.includeBandwidth !== false;
+    const overview = await networkMonitor.runProbe({ includeBandwidth });
+    heartbeatService.sendOnce().catch(() => {});
+    return res.json({
+        ok: true,
+        network: overview,
     });
 }
 
@@ -824,6 +869,26 @@ async function runDiagnosticsApi(req, res) {
         }
     }
 
+    // 7. Monitor Forense de Red 3-Puntos (LAN PBX + Internet WAN/Mbps + EVA Cloud)
+    const netOverview = await networkMonitor.runProbe({ includeBandwidth: true });
+    const netStatus =
+        netOverview.overallStatus === "critical"
+            ? "fail"
+            : netOverview.overallStatus === "degraded"
+              ? "warn"
+              : "ok";
+    const lanDesc = netOverview.lan?.ok === true ? `OK (${netOverview.lan.latencyMs ?? 0}ms)` : `FALLO (${netOverview.lan?.error || "sin respuesta"})`;
+    const wanDesc = netOverview.wan?.ok === true
+        ? `OK (${netOverview.wan.latencyMs ?? 0}ms${netOverview.wan.downloadMbps !== null ? `, ${netOverview.wan.downloadMbps} Mbps` : ""})`
+        : `FALLO (${netOverview.wan?.error || "sin salida"})`;
+    const evaDesc = netOverview.eva?.ok === true ? `OK (${netOverview.eva.latencyMs ?? 0}ms)` : netOverview.eva?.skipped ? "No configurado" : `FALLO (${netOverview.eva?.error || "sin alcance"})`;
+    checks.push({
+        id: "network_forensic",
+        title: "Monitor Forense de Red (LAN · WAN/Mbps · EVA)",
+        status: netStatus,
+        detail: `LAN PBX: ${lanDesc} | Internet WAN: ${wanDesc} | EVA Cloud: ${evaDesc} | Incidentes activos: ${netOverview.activeIncidentsCount} | Pendientes sync: ${netOverview.pendingSyncCount}`,
+    });
+
     return res.json({
         ok: true,
         ranAt: new Date().toISOString(),
@@ -841,6 +906,8 @@ module.exports = {
     getOverviewApi,
     getAuditApi,
     flushOutboxApi,
+    getNetworkIncidentsApi,
+    runNetworkProbeApi,
     hangupChannelApi,
     getConfigApi,
     updateConfigApi,

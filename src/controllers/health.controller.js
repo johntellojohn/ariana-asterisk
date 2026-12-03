@@ -1,6 +1,7 @@
 const env = require("../config/env");
 const ariService = require("../modules/ari/ari.service");
 const ariBridgeService = require("../modules/ari/ari-bridge.service");
+const networkMonitor = require("../modules/audit/network-monitor.service");
 const pbxService = require("../modules/pbx/pbx.service");
 const { resolveGatewayCapabilities } = require("../modules/pbx/asterisk-capabilities");
 const renderHealthPage = require("../views/health-page");
@@ -23,6 +24,7 @@ function index(req, res) {
         ari: ariService.getStatus(),
         sipBridge: ariBridgeService.getStatus(),
         pbx: pbxService.getStatus(),
+        network: networkMonitor.getSummary(),
     };
 
     respond(req, res, payload);
@@ -39,6 +41,7 @@ function health(req, res) {
         ari: ariService.getStatus(),
         sipBridge: ariBridgeService.getStatus(),
         pbx: pbxService.getStatus(),
+        network: networkMonitor.getSummary(),
     };
 
     respond(req, res, payload);

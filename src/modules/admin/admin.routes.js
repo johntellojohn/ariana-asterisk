@@ -17,6 +17,8 @@ router.get("/api/overview", adminAuth.requireAdminAuth("api"), adminController.g
 router.get("/api/audit", adminAuth.requireAdminAuth("api"), adminController.getAuditApi);
 router.post("/api/outbox/flush", adminAuth.requireAdminAuth("api"), adminController.flushOutboxApi);
 router.post("/api/channels/hangup", adminAuth.requireAdminAuth("api"), adminController.hangupChannelApi);
+router.get("/api/network/incidents", adminAuth.requireAdminAuth("api"), adminController.getNetworkIncidentsApi);
+router.post("/api/network/probe", adminAuth.requireAdminAuth("api"), adminController.runNetworkProbeApi);
 router.get("/api/config", adminAuth.requireAdminAuth("api"), adminController.getConfigApi);
 router.post("/api/config", adminAuth.requireAdminAuth("api"), adminController.updateConfigApi);
 router.post("/api/diagnostics", adminAuth.requireAdminAuth("api"), adminController.runDiagnosticsApi);

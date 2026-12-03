@@ -236,6 +236,8 @@ input:focus, select:focus { outline: none; border-color: var(--primary); }
 .alert-ok { background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.35); color: #bbf7d0; }
 .queue-strip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .queue-strip-row:last-child { margin-bottom: 0; }
+.network-incidents-wrap { margin-top: 12px; }
+td.wrap-cell { white-space: normal; min-width: 240px; max-width: 440px; line-height: 1.35; }
 
 @media (max-width: 860px) {
   .app-body { grid-template-columns: 1fr; }
