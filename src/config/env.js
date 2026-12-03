@@ -96,7 +96,7 @@ const env = {
     ),
     netMonitorBandwidthUrl:
         process.env.NET_MONITOR_BANDWIDTH_URL ||
-        "https://speed.cloudflare.com/__down?bytes=262144",
+        "https://speed.cloudflare.com/__down?bytes=1048576",
     netMonitorMinBandwidthMbps: toNumber(process.env.NET_MONITOR_MIN_MBPS, 5),
     netMonitorHighLatencyMs: toNumber(process.env.NET_MONITOR_HIGH_LATENCY_MS, 450),
     netMonitorFailureThreshold: toNumber(process.env.NET_MONITOR_FAILURE_THRESHOLD, 2),

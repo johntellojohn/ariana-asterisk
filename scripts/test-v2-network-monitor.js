@@ -134,17 +134,24 @@ async function run() {
     probeState.eva = { ok: true, latencyMs: 70, error: null };
     await monitor.runProbe();
 
-    // 7. Severe low bandwidth (< 2 Mbps) opens low_bandwidth immediately and resolves when speed returns
-    probeState.mbps = { ok: true, mbps: 1.4, bytes: 262144, durationMs: 1498, error: null };
+    // 7. Low bandwidth requires 2 consecutive readings (severity warning -> degraded, never false Corte Activo)
+    probeState.mbps = { ok: true, mbps: 1.4, bytes: 1048576, durationMs: 5990, error: null };
     fakeNow += 10000;
     await monitor.runBandwidthCheck();
+    assert.strictEqual(monitor.getOverview().activeIncidentsCount, 0, "Single low Mbps reading should not alert");
+
+    fakeNow += 10000;
+    await monitor.runBandwidthCheck();
+    assert.strictEqual(monitor.getOverview().overallStatus, "degraded");
     assert.strictEqual(monitor.getOverview().activeIncidentsCount, 1);
     assert.strictEqual(monitor.getOverview().activeIncidents[0].code, "low_bandwidth");
+    assert.strictEqual(monitor.getOverview().activeIncidents[0].severity, "warning");
 
-    probeState.mbps = { ok: true, mbps: 42.5, bytes: 262144, durationMs: 49, error: null };
+    probeState.mbps = { ok: true, mbps: 42.5, bytes: 1048576, durationMs: 197, error: null };
     fakeNow += 30000;
     await monitor.runBandwidthCheck();
     assert.strictEqual(monitor.getOverview().activeIncidentsCount, 0);
+    assert.strictEqual(monitor.getOverview().overallStatus, "healthy");
 
     // 8. ACK from EVA removes synced incidents from pendingSync
     const pendingBeforeAck = monitor.getPendingIncidentsForSync();

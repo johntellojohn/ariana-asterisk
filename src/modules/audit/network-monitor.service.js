@@ -66,29 +66,62 @@ function defaultTcpProbe(host, port, timeoutMs = 2500) {
     });
 }
 
-async function defaultMeasureBandwidth(url, timeoutMs = 8000, maxBytes = 524288) {
+async function defaultMeasureBandwidth(url, timeoutMs = 10000, maxBytes = 2097152) {
     const targetUrl = String(url || "").trim();
     if (!targetUrl) {
         return { ok: false, mbps: null, bytes: 0, durationMs: null, error: "Bandwidth URL not configured" };
     }
 
-    const startedAt = Date.now();
+    const requestStartedAt = Date.now();
+    const effectiveTimeout = Math.max(2000, Number(timeoutMs) || 10000);
     try {
         const response = await axios.get(targetUrl, {
-            responseType: "arraybuffer",
-            timeout: Math.max(2000, Number(timeoutMs) || 8000),
-            maxContentLength: maxBytes,
-            maxBodyLength: maxBytes,
+            responseType: "stream",
+            timeout: effectiveTimeout,
             headers: {
                 "Cache-Control": "no-cache",
                 Pragma: "no-cache",
             },
             validateStatus: (status) => status >= 200 && status < 300,
         });
-        const durationMs = Math.max(1, Date.now() - startedAt);
-        const bytes = response.data ? Buffer.byteLength(response.data) : 0;
-        if (bytes < 1024) {
-            return { ok: false, mbps: null, bytes, durationMs, error: `Payload too small (${bytes}B)` };
+
+        // Measure pure transfer time after headers arrive so cold DNS/TCP/TLS TTFB doesn't skew Mbps.
+        const transferStartedAt = Date.now();
+        const ttfbMs = Math.max(0, transferStartedAt - requestStartedAt);
+        let bytes = 0;
+
+        await new Promise((resolve, reject) => {
+            const stream = response.data;
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                stream.destroy();
+                reject(new Error(`Bandwidth transfer timeout (${effectiveTimeout}ms)`));
+            }, effectiveTimeout);
+
+            const finish = (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (err) reject(err);
+                else resolve();
+            };
+
+            stream.on("data", (chunk) => {
+                bytes += chunk.length;
+                if (bytes > maxBytes) {
+                    stream.destroy();
+                    finish(null);
+                }
+            });
+            stream.on("end", () => finish(null));
+            stream.on("error", (err) => finish(err));
+        });
+
+        const durationMs = Math.max(10, Date.now() - transferStartedAt);
+        if (bytes < 4096) {
+            return { ok: false, mbps: null, bytes, durationMs, ttfbMs, error: `Payload too small (${bytes}B)` };
         }
         const mbps = Number(((bytes * 8) / (durationMs / 1000) / 1_000_000).toFixed(2));
         return {
@@ -96,6 +129,7 @@ async function defaultMeasureBandwidth(url, timeoutMs = 8000, maxBytes = 524288)
             mbps,
             bytes,
             durationMs,
+            ttfbMs,
             checkedAt: new Date().toISOString(),
             error: null,
         };
@@ -104,7 +138,7 @@ async function defaultMeasureBandwidth(url, timeoutMs = 8000, maxBytes = 524288)
             ok: false,
             mbps: null,
             bytes: 0,
-            durationMs: Math.max(1, Date.now() - startedAt),
+            durationMs: Math.max(1, Date.now() - requestStartedAt),
             checkedAt: new Date().toISOString(),
             error: error?.code || error?.message || "Bandwidth probe failed",
         };
@@ -473,8 +507,8 @@ class NetworkMonitorService {
         this.bandwidthProbing = true;
         try {
             const result = await this.bandwidthProbeFn(
-                cfg.bandwidthUrl || "https://speed.cloudflare.com/__down?bytes=262144",
-                cfg.bandwidthTimeoutMs || 8000
+                cfg.bandwidthUrl || "https://speed.cloudflare.com/__down?bytes=1048576",
+                cfg.bandwidthTimeoutMs || 10000
             );
             const checkedAt = result.checkedAt || new Date(this.nowFn()).toISOString();
             this.lastTickAt = checkedAt;
@@ -483,8 +517,16 @@ class NetworkMonitorService {
                 this.lastSnapshot.wan.downloadMbps = result.mbps;
                 this.lastSnapshot.wan.bandwidthCheckedAt = checkedAt;
                 this.lastSnapshot.wan.bandwidthError = null;
-                this.evaluateBandwidthThreshold(result.mbps, cfg);
+                const changed = this.evaluateBandwidthThreshold(result.mbps, cfg);
+                this.lastSnapshot.overallStatus = this.computeOverallStatus();
                 await this.persistState();
+                if (changed && this.onTransition) {
+                    try {
+                        this.onTransition(this.getSummary());
+                    } catch (_err) {
+                        // non-fatal
+                    }
+                }
             } else {
                 this.lastSnapshot.wan.bandwidthCheckedAt = checkedAt;
                 this.lastSnapshot.wan.bandwidthError = result.error || "No medible";
@@ -501,25 +543,24 @@ class NetworkMonitorService {
 
     evaluateBandwidthThreshold(mbps, cfg) {
         const minMbps = Math.max(0.5, Number(cfg.minBandwidthMbps) || 5);
-        const severeMbps = Math.min(2, minMbps / 2);
 
         if (mbps < minMbps) {
             this.streaks.lowBandwidth += 1;
-            const thresholdMet = mbps < severeMbps || this.streaks.lowBandwidth >= 2;
-            if (thresholdMet) {
-                this.openIncident({
+            if (this.streaks.lowBandwidth >= 2) {
+                return this.openIncident({
                     code: "low_bandwidth",
-                    severity: mbps < severeMbps ? "critical" : "warning",
+                    severity: "warning",
                     title: `Ancho de banda WAN bajo (${mbps} Mbps)`,
-                    cause: `Descarga WAN medida en ${mbps} Mbps, por debajo del umbral VoIP mínimo (${minMbps} Mbps). Riesgo de audio entrecortado o pérdida de paquetes.`,
+                    cause: `Descarga WAN medida en ${mbps} Mbps (2 mediciones consecutivas por debajo de ${minMbps} Mbps). Riesgo de audio entrecortado o pérdida de paquetes.`,
                 });
             }
-        } else {
-            this.streaks.lowBandwidth = 0;
-            this.resolveIncident("low_bandwidth", {
-                recoveryNote: `Ancho de banda normalizado en ${mbps} Mbps`,
-            });
+            return false;
         }
+
+        this.streaks.lowBandwidth = 0;
+        return this.resolveIncident("low_bandwidth", {
+            recoveryNote: `Ancho de banda normalizado en ${mbps} Mbps`,
+        });
     }
 
     async runProbe(options = {}) {
