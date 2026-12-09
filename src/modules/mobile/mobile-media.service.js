@@ -5,6 +5,7 @@ const env = require("../../config/env");
 const ariService = require("../ari/ari.service");
 const disconnectToneDetector = require("../ari/disconnect-tone-detector");
 const pbxService = require("../pbx/pbx.service");
+const callState = require("../pbx/call-state.service");
 const laravelService = require("../laravel/laravel.service");
 const { CallRecording } = require("../calls/call-recording");
 const {
@@ -16,6 +17,65 @@ const {
 
 const mobileSessionsById = new Map();
 const mobileSessionsByLinkedId = new Map();
+
+function hasActiveMobileSessionForExtension(ext, excludeSession = null) {
+    const clean = String(ext || "").trim();
+    if (!clean) {
+        return false;
+    }
+
+    for (const session of mobileSessionsById.values()) {
+        if (session !== excludeSession && session.status !== "closed") {
+            const pausedExt = String(session.pausedAgentExtension || "").trim();
+            if (pausedExt && pausedExt === clean) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+function scheduleOrphanWsWatchdog(session) {
+    if (session && session.orphanWsTimer) {
+        clearTimeout(session.orphanWsTimer);
+        session.orphanWsTimer = null;
+    }
+
+    const timeoutMs = Number(env.ariMediaOrphanWsTimeoutMs || 0);
+    if (!session || session.status === "closed" || timeoutMs <= 0) {
+        return;
+    }
+
+    if (session.agentWs && session.agentWs.readyState === 1) {
+        return;
+    }
+
+    session.orphanWsTimer = setTimeout(() => {
+        session.orphanWsTimer = null;
+        if (session.status === "closed") {
+            return;
+        }
+        if (session.agentWs && session.agentWs.readyState === 1) {
+            return;
+        }
+
+        console.warn("[mobile:media] orphan WS watchdog expired, closing session and unpausing agent", {
+            linkedid: session.linkedid,
+            timeoutMs,
+            pausedAgentExtension: session.pausedAgentExtension || null,
+        });
+
+        closeMediaSession(session.id, "agent_ws_connect_timeout", {
+            unpauseImmediate: true,
+            unpauseReason: "orphan_ws_timeout",
+        }).catch(() => {});
+    }, timeoutMs);
+
+    if (typeof session.orphanWsTimer.unref === "function") {
+        session.orphanWsTimer.unref();
+    }
+}
 
 ariService.onSessionEvent((session, event) => {
     if (!["StasisEnd", "ChannelDestroyed"].includes(event.type)) {
@@ -169,6 +229,11 @@ function registerPendingMediaSession(linkedid, options = {}) {
         callbackUrl: options.callbackUrl || options.callback_url || null,
         outboundCallId: options.outboundCallId || options.outbound_call_id || null,
         direction: options.direction || "OUTBOUND",
+        pausedAgentExtension: options.extension ? String(options.extension).trim() : null,
+        pausedQueue: String(options.queue || "650").trim() || "650",
+        agentPaused: Boolean(options.prePaused),
+        agentUnpaused: false,
+        orphanWsTimer: null,
         lastError: null,
         linkedidAliases: new Set([targetLinkedid]),
         recording: new CallRecording({
@@ -221,6 +286,55 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
 
     const outboundKey =
         options.outboundCallId || options.outbound_call_id || existing?.outboundCallId || null;
+    const agentExtension =
+        String(options.extension || options.agent_extension || existing?.pausedAgentExtension || "").trim() || null;
+    const targetQueue = String(options.queue || existing?.pausedQueue || "650").trim() || "650";
+
+    let prePausedHere = false;
+    let prePausedConfirmed = Boolean(options.prePaused || existing?.agentPaused);
+
+    if (agentExtension && !prePausedConfirmed && typeof pbxService.pauseQueueMember === "function") {
+        try {
+            const pauseResult = await pbxService.pauseQueueMember({
+                extension: agentExtension,
+                queue: targetQueue,
+                paused: true,
+                reason: "in_call_mobile",
+            });
+            prePausedHere = Boolean(
+                !pauseResult?.skipped &&
+                (pauseResult?.ok || pauseResult?.results?.some((r) => r.ok && !r.skipped))
+            );
+            prePausedConfirmed = Boolean(
+                pauseResult &&
+                (pauseResult.ok || pauseResult.skipped || pauseResult.results?.some((r) => r.ok))
+            );
+        } catch (err) {
+            console.warn("[mobile:media] failed to pre-pause agent in queue", {
+                linkedid: targetLinkedid,
+                extension: agentExtension,
+                message: err.message,
+            });
+        }
+    }
+
+    const rollbackPrePausedAgent = async (rollbackReason = "mobile_media_start_failed") => {
+        if (!prePausedHere || !agentExtension || typeof pbxService.pauseQueueMember !== "function") {
+            return;
+        }
+        prePausedHere = false;
+        if (hasActiveMobileSessionForExtension(agentExtension)) {
+            return;
+        }
+        await pbxService
+            .pauseQueueMember({
+                extension: agentExtension,
+                queue: targetQueue,
+                paused: false,
+                reason: rollbackReason,
+            })
+            .catch(() => {});
+    };
 
     let baseSession = ariService.getSessionByLinkedId(targetLinkedid);
     if (!baseSession && outboundKey) {
@@ -228,6 +342,10 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
     }
 
     if (!baseSession || !baseSession.inStasis) {
+        callState.markStasisRedirectPending(
+            targetLinkedid,
+            Math.max(7000, Number(env.ariStasisWaitMs || 5000) + 2500)
+        );
         if (env.ariStasisRedirectEnabled && typeof pbxService.redirectCallToStasis === "function") {
             console.log("[mobile:media] Llamada entrante no está en Stasis. Redirigiendo canal AMI a Stasis...", {
                 targetLinkedid,
@@ -246,18 +364,25 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
     }
 
     if (!baseSession) {
+        callState.clearStasisRedirectPending(targetLinkedid);
+        await rollbackPrePausedAgent("ari_session_not_found");
         const error = new Error("ARI session not found for mobile linkedid: " + targetLinkedid);
         error.status = 404;
         throw error;
     }
 
     if (!baseSession.inStasis) {
+        callState.clearStasisRedirectPending(targetLinkedid);
+        await rollbackPrePausedAgent("channel_not_in_stasis");
         const error = new Error(
             `El canal móvil (${baseSession.channelId || targetLinkedid}) no ingresó a Stasis.`
         );
         error.status = 422;
         throw error;
     }
+
+    callState.markStasisActivated(targetLinkedid);
+    callState.clearStasisRedirectPending(targetLinkedid);
 
     const effectiveKey = baseSession.linkedid || baseSession.channelId || targetLinkedid;
 
@@ -273,7 +398,20 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
     const mediaSession =
         existing && existing.status !== "closed"
             ? existing
-            : registerPendingMediaSession(targetLinkedid, options);
+            : registerPendingMediaSession(targetLinkedid, {
+                ...options,
+                extension: agentExtension,
+                queue: targetQueue,
+                prePaused: prePausedConfirmed,
+            });
+
+    if (agentExtension) {
+        mediaSession.pausedAgentExtension = agentExtension;
+        mediaSession.pausedQueue = targetQueue;
+        if (prePausedConfirmed) {
+            mediaSession.agentPaused = true;
+        }
+    }
 
     mediaSession.channelId = bridgedSession.channelId;
     mediaSession.bridgeId = bridgedSession.bridgeId;
@@ -311,6 +449,10 @@ async function startMediaSessionByLinkedId(linkedid, options = {}) {
                 ? "agent_connected"
                 : "ready";
         mediaSession.updatedAt = new Date().toISOString();
+
+        if (mediaSession.status === "ready") {
+            scheduleOrphanWsWatchdog(mediaSession);
+        }
 
         return snapshotMediaSession(mediaSession);
     } catch (error) {
@@ -357,6 +499,11 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
 
     if (session.agentWs && session.agentWs.readyState === 1) {
         session.agentWs.close(1000, "agent_replaced");
+    }
+
+    if (session.orphanWsTimer) {
+        clearTimeout(session.orphanWsTimer);
+        session.orphanWsTimer = null;
     }
 
     session.agentWs = ws;
@@ -415,7 +562,7 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
     return true;
 }
 
-async function closeMediaSession(idOrLinkedid, reason = "closed") {
+async function closeMediaSession(idOrLinkedid, reason = "closed", options = {}) {
     const key = String(idOrLinkedid || "").trim();
     const session = mobileSessionsById.get(key) || mobileSessionsByLinkedId.get(key);
 
@@ -423,10 +570,16 @@ async function closeMediaSession(idOrLinkedid, reason = "closed") {
         return session ? snapshotMediaSession(session) : null;
     }
 
+    if (session.orphanWsTimer) {
+        clearTimeout(session.orphanWsTimer);
+        session.orphanWsTimer = null;
+    }
+
     session.status = "closed";
     session.closedAt = new Date().toISOString();
     session.updatedAt = session.closedAt;
     session.closeReason = reason;
+    session.agentUnpaused = false;
 
     if (session.agentWs && session.agentWs.readyState === 1) {
         try {
@@ -494,6 +647,51 @@ async function closeMediaSession(idOrLinkedid, reason = "closed") {
         }
     } else if (mobileSessionsByLinkedId.get(session.linkedid) === session) {
         mobileSessionsByLinkedId.delete(session.linkedid);
+    }
+
+    const agentExt = String(session.pausedAgentExtension || options.agentExtension || "").trim() || null;
+    const queue = String(session.pausedQueue || options.queue || "650").trim() || "650";
+    const unpauseReason = String(options.unpauseReason || "").trim() || "available";
+    session.pausedAgentExtension = null;
+
+    if (agentExt && typeof pbxService.pauseQueueMember === "function" && !options.skipUnpause) {
+        const runUnpause = async () => {
+            if (hasActiveMobileSessionForExtension(agentExt, session)) {
+                return;
+            }
+            try {
+                await pbxService.pauseQueueMember({
+                    extension: agentExt,
+                    queue,
+                    paused: false,
+                    reason: unpauseReason,
+                });
+                session.agentUnpaused = true;
+            } catch (err) {
+                console.warn("[mobile:media] auto-unpause agent failed", {
+                    linkedid: session.linkedid,
+                    extension: agentExt,
+                    queue,
+                    message: err.message,
+                });
+            }
+        };
+
+        const unpauseDelayMs =
+            reason === "agent_ws_connect_timeout" || Boolean(options.unpauseImmediate)
+                ? 0
+                : Math.max(0, Number(env.ariMediaAutoUnpauseDelayMs || 0));
+
+        if (unpauseDelayMs > 0) {
+            const timer = setTimeout(() => {
+                runUnpause().catch(() => {});
+            }, unpauseDelayMs);
+            if (typeof timer.unref === "function") {
+                timer.unref();
+            }
+        } else {
+            await runUnpause().catch(() => {});
+        }
     }
 
     return snapshotMediaSession(session);
@@ -837,6 +1035,8 @@ async function waitForAriSession(linkedid, timeoutMs, fallbackKey = null) {
         }
 
         if (session && session.inStasis) {
+            callState.markStasisActivated(linkedid);
+            callState.clearStasisRedirectPending(linkedid);
             return session;
         }
 
@@ -929,6 +1129,9 @@ function snapshotMediaSession(session) {
         agentFramesDroppedNoRtp: session.agentFramesDroppedNoRtp || 0,
         browserFramesSent: session.browserFramesSent,
         activeAgentId: session.activeAgentId,
+        pausedAgentExtension: session.pausedAgentExtension || null,
+        agentPaused: Boolean(session.agentPaused),
+        agentUnpaused: Boolean(session.agentUnpaused),
         agentWebSocketUrl: session.agentWebSocketUrl,
         agentWebSocketPath: session.agentWebSocketPath,
         hasAgentWebSocket: Boolean(session.agentWs && session.agentWs.readyState === 1),
@@ -943,6 +1146,7 @@ module.exports = {
     startMediaSessionByLinkedId,
     getMediaSession,
     hasSession,
+    hasActiveMobileSessionForExtension,
     listMediaSessions,
     closeMediaSession,
     stopMediaSessionByLinkedId,

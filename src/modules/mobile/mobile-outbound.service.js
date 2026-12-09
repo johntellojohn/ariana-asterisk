@@ -241,6 +241,8 @@ class MobileOutboundService {
             this.linkCall(call, event);
         }
 
+        const resolvedTenant = call.tenant || this.env.laravelTenantDatabase || undefined;
+
         return {
             direction: "OUTBOUND",
             client_source: "mobile",
@@ -252,7 +254,8 @@ class MobileOutboundService {
             agent_id: call.agentId,
             device_id: call.deviceId,
             customer_id: call.customerId || null,
-            tenant: call.tenant || undefined,
+            tenant: resolvedTenant,
+            database: resolvedTenant,
             mode: call.mode,
         };
     }
@@ -684,6 +687,7 @@ class MobileOutboundService {
         const externalCallId = call.linkedid || call.outboundCallId;
         const causeCode = extra.cause_code || call.hangupCause || null;
         const hangupReason = extra.reason || call.hangupReason || null;
+        const resolvedTenant = call.tenant || this.env.laravelTenantDatabase || undefined;
         const payload = {
             source: "ariana-asterisk-mobile-outbound",
             client_source: "mobile",
@@ -693,7 +697,8 @@ class MobileOutboundService {
             device_id: call.deviceId,
             customer_id: call.customerId,
             agent_id: call.agentId,
-            tenant: call.tenant || undefined,
+            tenant: resolvedTenant,
+            database: resolvedTenant,
             mode: call.mode,
             cause_code: causeCode,
             reason: hangupReason,

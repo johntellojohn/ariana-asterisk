@@ -1,6 +1,8 @@
+const env = require("../../config/env");
 const mobileOutboundService = require("./mobile-outbound.service");
 const mobileMediaService = require("./mobile-media.service");
 const pbxService = require("../pbx/pbx.service");
+const callState = require("../pbx/call-state.service");
 const ami = require("./mobile-ami.service");
 
 function getPbxCall(linkedid) {
@@ -134,9 +136,13 @@ async function hangup(req, res, next) {
 
 // POST /api/mobile/calls/:linkedid/answer
 async function answer(req, res) {
-    try {
-        const linkedid = req.params.linkedid;
+    const linkedid = req.params.linkedid;
+    const extension = String(req.body?.extension || req.body?.agent_extension || "").trim();
+    const queue = String(req.body?.queue || "650").trim() || "650";
+    let prePausedHere = false;
+    let prePausedConfirmed = false;
 
+    try {
         // 1. Priorizar el canal primario enviado por EVA en req.body.channel (ej: PJSIP/fxo-0000000d)
         let channelToRedirect = req.body?.channel;
 
@@ -162,7 +168,39 @@ async function answer(req, res) {
             });
         }
 
+        if (extension && typeof pbxService.pauseQueueMember === "function") {
+            try {
+                const pauseResult = await pbxService.pauseQueueMember({
+                    extension,
+                    queue,
+                    paused: true,
+                    reason: "in_call_mobile",
+                });
+                prePausedHere = Boolean(
+                    !pauseResult?.skipped &&
+                    (pauseResult?.ok || pauseResult?.results?.some((r) => r.ok && !r.skipped))
+                );
+                prePausedConfirmed = Boolean(
+                    pauseResult &&
+                    (pauseResult.ok || pauseResult.skipped || pauseResult.results?.some((r) => r.ok))
+                );
+            } catch (pauseErr) {
+                console.warn("[MOBILE ANSWER WARN] No se pudo pre-pausar agente en cola:", {
+                    linkedid,
+                    extension,
+                    queue,
+                    message: pauseErr.message,
+                });
+            }
+        }
+
         console.log(`[MOBILE ANSWER] Redirigiendo canal ${channelToRedirect} a Stasis [ariana-ari]...`);
+
+        // Marcar redirección pendiente en callState antes del Redirect AMI para evitar falso ABANDONED
+        callState.markStasisRedirectPending(
+            linkedid,
+            Math.max(7000, Number(env.ariStasisWaitMs || 5000) + 2500)
+        );
 
         // 3. Ejecutar AMI Redirect hacia el contexto [ariana-ari]
         await ami.action({
@@ -176,7 +214,9 @@ async function answer(req, res) {
         // 4. Iniciar sesión de medios WebRTC/WebSocket para el móvil
         const mediaSession = await mobileMediaService.startMediaSessionByLinkedId(linkedid, {
             agentId: req.body?.agent_id || req.body?.agentId,
-            extension: req.body?.extension || req.body?.agent_extension,
+            extension,
+            queue,
+            prePaused: prePausedConfirmed,
         });
 
         return res.json({
@@ -188,6 +228,22 @@ async function answer(req, res) {
             },
         });
     } catch (error) {
+        callState.clearStasisRedirectPending(linkedid);
+        if (
+            prePausedHere &&
+            extension &&
+            typeof pbxService.pauseQueueMember === "function" &&
+            !mobileMediaService.hasActiveMobileSessionForExtension(extension)
+        ) {
+            await pbxService
+                .pauseQueueMember({
+                    extension,
+                    queue,
+                    paused: false,
+                    reason: "mobile_answer_failed",
+                })
+                .catch(() => { });
+        }
         console.error("[MOBILE ANSWER ERROR]:", error);
         return res.status(500).json({ ok: false, error: error.message });
     }
