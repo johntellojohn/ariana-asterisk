@@ -409,6 +409,9 @@ class CallRecording {
                 analysis: result.analysis,
                 metadata: result.metadata,
             },
+        }, {
+            lane: "background",
+            dedupeKey: `recording:${this.sessionId || this.linkedid}`,
         });
     }
 

@@ -40,10 +40,16 @@ const env = {
     nodeEnv,
     port: toNumber(process.env.PORT, 3002),
     appName: process.env.APP_NAME || "Ariana Asterisk Gateway",
-    buildVersion: process.env.APP_BUILD_VERSION || "ari-ai-trunk-v1",
+    buildVersion: process.env.APP_BUILD_VERSION || "ari-ai-trunk-v2",
     publicBaseUrl: normalizePublicBaseUrl(process.env.PUBLIC_BASE_URL, nodeEnv),
     corsOrigins: toList(process.env.CORS_ORIGINS, ["*"]),
     logLevel: process.env.LOG_LEVEL || "info",
+    dataDir: process.env.DATA_DIR || path.join(process.cwd(), "data"),
+    configMasterKey: process.env.CONFIG_MASTER_KEY || "",
+    adminBootstrapUser: process.env.ADMIN_BOOTSTRAP_USER || "admin",
+    adminBootstrapPassword: process.env.ADMIN_BOOTSTRAP_PASSWORD || "",
+    adminSessionSecret: process.env.ADMIN_SESSION_SECRET || "",
+    adminSessionTtlMs: toNumber(process.env.ADMIN_SESSION_TTL_MS, 12 * 60 * 60 * 1000),
 
     asteriskApiToken:
         process.env.ASTERISK_API_TOKEN ||
@@ -70,6 +76,46 @@ const env = {
     laravelCallbackTimeoutMs: toNumber(
         process.env.LARAVEL_CALLBACK_TIMEOUT_MS,
         30000
+    ),
+    laravelHeartbeatEnabled: toBoolean(
+        process.env.LARAVEL_HEARTBEAT_ENABLED,
+        true
+    ),
+    laravelHeartbeatPath:
+        process.env.LARAVEL_HEARTBEAT_PATH || "/api/trunk-calls/heartbeat",
+    laravelHeartbeatIntervalMs: toNumber(
+        process.env.LARAVEL_HEARTBEAT_INTERVAL_MS,
+        60000
+    ),
+    netMonitorEnabled: toBoolean(process.env.NET_MONITOR_ENABLED, true),
+    netMonitorIntervalMs: toNumber(process.env.NET_MONITOR_INTERVAL_MS, 20000),
+    netMonitorBandwidthEnabled: toBoolean(process.env.NET_MONITOR_BANDWIDTH_ENABLED, true),
+    netMonitorBandwidthIntervalMs: toNumber(
+        process.env.NET_MONITOR_BANDWIDTH_INTERVAL_MS,
+        15 * 60 * 1000
+    ),
+    netMonitorBandwidthUrl:
+        process.env.NET_MONITOR_BANDWIDTH_URL ||
+        "https://speed.cloudflare.com/__down?bytes=1048576",
+    netMonitorMinBandwidthMbps: toNumber(process.env.NET_MONITOR_MIN_MBPS, 5),
+    netMonitorHighLatencyMs: toNumber(process.env.NET_MONITOR_HIGH_LATENCY_MS, 450),
+    netMonitorFailureThreshold: toNumber(process.env.NET_MONITOR_FAILURE_THRESHOLD, 2),
+    netMonitorRebootGapMs: toNumber(process.env.NET_MONITOR_REBOOT_GAP_MS, 90000),
+    netMonitorLanHost: process.env.NET_MONITOR_LAN_HOST || "",
+    netMonitorLanPort: toNumber(process.env.NET_MONITOR_LAN_PORT, 5038),
+    netMonitorWanTargets: toList(process.env.NET_MONITOR_WAN_TARGETS, [
+        "1.1.1.1:443",
+        "8.8.8.8:443",
+    ]),
+    auditRetentionDays: toNumber(process.env.AUDIT_RETENTION_DAYS, 15),
+    outboxMaxItems: toNumber(process.env.OUTBOX_MAX_ITEMS, 5000),
+    outboxMaxConcurrency: Math.max(
+        1,
+        Math.min(16, toNumber(process.env.WEBHOOK_MAX_CONCURRENCY || process.env.OUTBOX_MAX_CONCURRENCY, 6))
+    ),
+    outboxHistoricalSyncThresholdMs: toNumber(
+        process.env.OUTBOX_HISTORICAL_SYNC_THRESHOLD_MS,
+        5 * 60 * 1000
     ),
 
     openaiApiKey: process.env.OPENAI_API_KEY || "",
@@ -138,6 +184,7 @@ const env = {
     pbxDefaultCallerIdNumber: process.env.PBX_DEFAULT_CALLER_ID_NUMBER || "",
     pbxDirectTrunkEndpoint: process.env.PBX_DIRECT_TRUNK_ENDPOINT || "",
     pbxHangupCause: toNumber(process.env.PBX_HANGUP_CAUSE, 16),
+    pbxAnswerMode: String(process.env.PBX_ANSWER_MODE || process.env.TRUNK_ANSWER_MODE || "auto").trim().toLowerCase() || "auto",
     trunkOutboundEnabled: toBoolean(process.env.TRUNK_OUTBOUND_ENABLED, false),
     trunkOutboundRetentionMs: toNumber(
         process.env.TRUNK_OUTBOUND_RETENTION_MS,
@@ -192,7 +239,24 @@ const env = {
     ariExternalMediaFormat: process.env.ARI_EXTERNAL_MEDIA_FORMAT || "ulaw",
     ariExternalMediaPayloadType: toNumber(process.env.ARI_EXTERNAL_MEDIA_PAYLOAD_TYPE, 0),
     ariExternalMediaFrameMs: toNumber(process.env.ARI_EXTERNAL_MEDIA_FRAME_MS, 20),
-    ariExternalMediaMaxQueueMs: toNumber(process.env.ARI_EXTERNAL_MEDIA_MAX_QUEUE_MS, 200),
+    ariExternalMediaMaxQueueMs: toNumber(process.env.ARI_EXTERNAL_MEDIA_MAX_QUEUE_MS, 320),
+    ariMediaOrphanWsTimeoutMs: toNumber(process.env.ARI_MEDIA_ORPHAN_WS_TIMEOUT_MS, 25000),
+    ariMediaDisconnectTimeoutMs: toNumber(process.env.ARI_MEDIA_DISCONNECT_TIMEOUT_MS, 90000),
+    ariMediaMaxCallDurationMs: toNumber(process.env.ARI_MEDIA_MAX_CALL_DURATION_MS, 2 * 60 * 60 * 1000),
+    ariMediaAutoUnpauseDelayMs: toNumber(
+        process.env.ARI_MEDIA_AUTO_UNPAUSE_DELAY_MS,
+        nodeEnv === "test" ? 0 : 1500
+    ),
+
+    // Headless Asterisk SIP Media Bridge (Fase 4B.2 para PBX Asterisk < 16.6)
+    sipBridgeEnabled: toBoolean(process.env.SIP_BRIDGE_ENABLED, false),
+    sipBridgeAriBaseUrl: process.env.SIP_BRIDGE_ARI_BASE_URL || "http://asterisk-media-bridge:8088",
+    sipBridgeAriUsername: process.env.SIP_BRIDGE_ARI_USERNAME || "ariana_bridge",
+    sipBridgeAriPassword: process.env.SIP_BRIDGE_ARI_PASSWORD || "",
+    sipBridgeAriAppName: process.env.SIP_BRIDGE_ARI_APP_NAME || "ariana-bridge",
+    sipBridgeDialContext: process.env.SIP_BRIDGE_DIAL_CONTEXT || "ariana-sip-bridge",
+    sipBridgeRtpHost: process.env.SIP_BRIDGE_RTP_HOST || "api",
+    sipBridgeWaitMs: toNumber(process.env.SIP_BRIDGE_WAIT_MS, 7000),
 };
 
 module.exports = env;

@@ -1,4 +1,5 @@
 const ariService = require("./ari.service");
+const ariBridgeService = require("./ari-bridge.service");
 const ariMediaService = require("./ari-media.service");
 const ariAiSessionService = require("./ari-ai-session.service");
 const env = require("../../config/env");
@@ -185,17 +186,36 @@ async function hangupSession(req, res, next) {
 
 async function hangupCall(req, res, next) {
     try {
-        const session = await ariService.hangupCallByLinkedId(
-            req.params.linkedid,
-            req.body.reason || "normal"
-        );
+        const linkedid = req.params.linkedid;
+        const reason = req.body.reason || "normal";
+        const activeMedia = ariMediaService.getMediaSession(linkedid);
+        const bridgeSession = ariBridgeService.getSessionByLinkedId(linkedid);
 
-        res.json({
+        if (activeMedia?.transport === "sip_bridge" || bridgeSession) {
+            if (activeMedia) {
+                await ariMediaService.closeMediaSession(activeMedia.id, reason).catch(() => {});
+            } else if (bridgeSession) {
+                await ariBridgeService.hangupCallByLinkedId(linkedid, reason).catch(() => {});
+            }
+
+            if (typeof pbxService.hangupCall === "function") {
+                await pbxService.hangupCall(linkedid, reason).catch(() => {});
+            }
+
+            return res.json({
+                ok: true,
+                data: bridgeSession || activeMedia,
+            });
+        }
+
+        const session = await ariService.hangupCallByLinkedId(linkedid, reason);
+
+        return res.json({
             ok: true,
             data: session,
         });
     } catch (error) {
-        next(error);
+        return next(error);
     }
 }
 
@@ -206,6 +226,8 @@ async function startCallMediaSession(req, res, next) {
             {
                 owner: "agent",
                 agentId: req.body.agent_id || req.body.agentId || null,
+                agentExtension: req.body.agent_extension || req.body.agentExtension || req.body.extension || null,
+                queue: req.body.queue || null,
                 tenant: req.body.tenant || req.body.database || null,
                 callbackUrl: req.body.callback_url || req.body.callbackUrl || null,
                 direction: req.body.direction || null,
@@ -227,17 +249,142 @@ async function startCallMediaSession(req, res, next) {
     }
 }
 
+async function transferCallMediaSession(req, res, next) {
+    try {
+        const linkedid = req.params.linkedid;
+        const session = await ariMediaService.prepareAgentTransfer(linkedid, {
+            fromAgentId: req.body?.from_agent_id || req.body?.fromAgentId || null,
+            fromExtension: req.body?.from_extension || req.body?.fromExtension || null,
+            toAgentId: req.body?.to_agent_id || req.body?.toAgentId || null,
+            toExtension: req.body?.to_extension || req.body?.toExtension || null,
+            queue: req.body?.queue || null,
+        });
+
+        if (!session) {
+            return res.json({
+                ok: true,
+                skipped: true,
+                reason: "media_session_not_found",
+                data: null,
+            });
+        }
+
+        res.json({
+            ok: true,
+            data: session,
+        });
+    } catch (error) {
+        next(error);
+    }
+}
+
 async function closeCallMediaSession(req, res, next) {
     try {
+        const linkedid = req.params.linkedid;
+        const reason = req.body?.reason || "closed_by_api";
+        const skipUnpause = Boolean(
+            req.body?.skip_unpause === true ||
+            req.body?.skipUnpause === true ||
+            req.body?.unpause === false
+        );
+        const hangupChannel = Boolean(
+            req.body?.hangup_channel === true ||
+            req.body?.hangupChannel === true
+        );
+        const unpauseImmediate = Boolean(
+            req.body?.unpause_immediate === true ||
+            req.body?.unpauseImmediate === true
+        );
+        const unpauseReason = String(
+            req.body?.unpause_reason ||
+            req.body?.unpauseReason ||
+            ""
+        ).trim() || null;
+        const agentExtension = String(
+            req.body?.agent_extension ||
+            req.body?.agentExtension ||
+            req.body?.extension ||
+            ""
+        ).trim() || null;
+        const queue = String(req.body?.queue || "").trim() || null;
+
         const session = await ariMediaService.closeMediaSession(
-            req.params.linkedid,
-            req.body.reason || "closed_by_api"
+            linkedid,
+            reason,
+            {
+                skipUnpause,
+                hangupChannel,
+                unpauseImmediate,
+                unpauseReason,
+                agentExtension,
+                queue,
+            }
         );
 
         if (!session) {
-            return res.status(404).json({
-                ok: false,
-                message: "ARI media session not found",
+            if (!hangupChannel) {
+                return res.status(404).json({
+                    ok: false,
+                    message: "ARI media session not found",
+                });
+            }
+
+            let primaryChannelHungUp = false;
+            const bridgeSession = ariBridgeService.getSessionByLinkedId(linkedid);
+            if (bridgeSession) {
+                await ariBridgeService.hangupCallByLinkedId(linkedid, reason)
+                    .then(() => { primaryChannelHungUp = true; })
+                    .catch((err) => {
+                        if (err?.status === 404 || err?.response?.status === 404) {
+                            primaryChannelHungUp = true;
+                        }
+                    });
+                if (typeof pbxService.hangupCall === "function") {
+                    await pbxService.hangupCall(linkedid, reason).catch(() => {});
+                }
+            } else {
+                await ariService.hangupCallByLinkedId(linkedid, reason)
+                    .then(() => { primaryChannelHungUp = true; })
+                    .catch((err) => {
+                        if (err?.status === 404 || err?.response?.status === 404) {
+                            primaryChannelHungUp = true;
+                        }
+                    });
+            }
+
+            let agentUnpaused = false;
+            if (
+                unpauseImmediate &&
+                !skipUnpause &&
+                agentExtension &&
+                typeof pbxService.pauseQueueMember === "function"
+            ) {
+                const stillBusy = ariMediaService.listMediaSessions().some(
+                    (other) => other.status !== "closed"
+                        && String(other.linkedid || "") !== String(linkedid || "")
+                        && String(other.pausedAgentExtension || "") === agentExtension
+                );
+                if (!stillBusy) {
+                    await pbxService.pauseQueueMember({
+                        extension: agentExtension,
+                        paused: false,
+                        reason: unpauseReason || "agent_hangup",
+                        queue: queue || "650",
+                    })
+                        .then(() => { agentUnpaused = true; })
+                        .catch(() => {});
+                }
+            }
+
+            return res.json({
+                ok: true,
+                data: {
+                    linkedid,
+                    status: "closed",
+                    alreadyClosed: true,
+                    primaryChannelHungUp,
+                    agentUnpaused,
+                },
             });
         }
 
@@ -455,6 +602,7 @@ module.exports = {
     showSession,
     showCall,
     startCallMediaSession,
+    transferCallMediaSession,
     closeCallMediaSession,
     startCallAiSession,
     activateCallAiSession,

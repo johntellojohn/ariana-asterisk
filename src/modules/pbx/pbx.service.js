@@ -2,6 +2,13 @@ const AsteriskManager = require("asterisk-manager");
 const EventEmitter = require("events");
 const env = require("../../config/env");
 const laravelService = require("../laravel/laravel.service");
+const auditLog = require("../audit/audit-log.service");
+const callState = require("./call-state.service");
+const { classifyChannel, isBridgeLegChannel } = require("./call-state.service");
+const queuePresence = require("./queue-presence.service");
+const { parseAsteriskVersion } = require("./asterisk-capabilities");
+
+let gcTimer = null;
 
 const trackedEvents = new Set([
     "dialbegin",
@@ -17,6 +24,7 @@ const trackedEvents = new Set([
     "agentconnect",
     "agentcomplete",
     "agentdump",
+    "agentringnoanswer",
     "agentringernoanswer",
     "queuememberpaused",
     "queuememberpause",
@@ -38,6 +46,8 @@ const conciseRawEvents = new Set([
     "agentcalled",
     "agentconnect",
     "agentcomplete",
+    "agentringnoanswer",
+    "agentringernoanswer",
     "queuememberpaused",
 ]);
 
@@ -46,6 +56,9 @@ let started = false;
 let connected = false;
 let lastAmiEventTime = null;
 let lastAmiError = null;
+let amiAsteriskRawVersion = null;
+let amiAsteriskDetectedAt = null;
+let lastQueueStatusSnapshot = null;
 
 const callEvents = [];
 const callsByLinkedId = new Map();
@@ -83,6 +96,7 @@ function start() {
         lastAmiError = null;
         console.log(`[pbx] AMI connected to ${env.pbxAmiHost}:${env.pbxAmiPort}`);
         enableAmiEvents();
+        probeAmiAsteriskVersion().catch(() => {});
     });
 
     ami.on("disconnect", () => {
@@ -100,10 +114,24 @@ function start() {
     ami.keepConnected();
     started = true;
 
+    if (!gcTimer) {
+        gcTimer = setInterval(() => {
+            pruneStaleTrackingData();
+        }, 60000);
+        if (typeof gcTimer.unref === "function") {
+            gcTimer.unref();
+        }
+    }
+
     return getStatus();
 }
 
 function stop() {
+    if (gcTimer) {
+        clearInterval(gcTimer);
+        gcTimer = null;
+    }
+
     if (ami && typeof ami.disconnect === "function") {
         ami.disconnect();
     }
@@ -111,6 +139,35 @@ function stop() {
     ami = null;
     started = false;
     connected = false;
+    amiAsteriskRawVersion = null;
+    amiAsteriskDetectedAt = null;
+    lastQueueStatusSnapshot = null;
+}
+
+function restart() {
+    stop();
+    queuePresence.reset();
+    return start();
+}
+
+function pruneStaleTrackingData() {
+    callState.pruneStaleCalls();
+    const cutoffMs = Date.now() - 15 * 60 * 1000;
+
+    for (const [linkedid, call] of callsByLinkedId.entries()) {
+        const lastMs = Date.parse(call.lastEventTime || call.firstEventTime || "");
+        const stateCall = callState.getCall(linkedid);
+        const terminal =
+            ["HANGUP", "ABANDONED", "COMPLETED", "BUSY", "NOANSWER", "CANCEL", "CHANUNAVAIL"].includes(
+                String(call.status || "").toUpperCase()
+            ) || (stateCall && ["ENDED", "ABANDONED", "CANCELLED", "NOANSWER", "BUSY", "FAILED"].includes(stateCall.status));
+
+        if (!stateCall || (terminal && Number.isFinite(lastMs) && lastMs < cutoffMs)) {
+            callsByLinkedId.delete(linkedid);
+            rawEventsByLinkedId.delete(linkedid);
+            actionsByLinkedId.delete(linkedid);
+        }
+    }
 }
 
 function extractExtensionNumber(value) {
@@ -119,7 +176,11 @@ function extractExtensionNumber(value) {
     }
 
     const text = String(value).trim();
-    const match = text.match(/(?:Local\/|PJSIP\/|SIP\/)?(\d{3,4})(?:@|\b)/i);
+    if (isBridgeLegChannel(text) || /^88\d{8}$/.test(text) || /^\d{6,}$/.test(text) || /^\d+\.\d+$/.test(text)) {
+        return "";
+    }
+
+    const match = text.match(/(?:Local\/|PJSIP\/|SIP\/)?(\d{2,5})(?:[@\-\/;,]|$)/i);
 
     return match ? match[1] : "";
 }
@@ -155,16 +216,18 @@ function handleManagerEvent(event) {
         event.Interface ||
         "";
     const queueName = String(event.queue || event.Queue || "").trim();
-    let agentExtension = extractExtensionNumber(agentCalledRaw);
-    if (!agentExtension && (event.destchannel || event.DestChannel)) {
-        agentExtension = extractExtensionNumber(event.destchannel || event.DestChannel);
+    const rawDestChannel = event.destchannel || event.DestChannel || "";
+    const isBridgeEvent = isBridgeLegChannel(rawDestChannel) || isBridgeLegChannel(event.channel || event.Channel || "");
+    let agentExtension = isBridgeEvent ? "" : extractExtensionNumber(agentCalledRaw);
+    if (!agentExtension && !isBridgeEvent && rawDestChannel) {
+        agentExtension = extractExtensionNumber(rawDestChannel);
     }
     const destCandidate = event.destination || event.Destination || "";
-    if (!agentExtension && destCandidate && String(destCandidate) !== queueName) {
+    if (!agentExtension && !isBridgeEvent && destCandidate && String(destCandidate) !== queueName) {
         agentExtension = extractExtensionNumber(destCandidate);
     }
     const extenCandidate = event.exten || event.Exten || "";
-    if (!agentExtension && extenCandidate && String(extenCandidate) !== queueName) {
+    if (!agentExtension && !isBridgeEvent && extenCandidate && String(extenCandidate) !== queueName) {
         agentExtension = extractExtensionNumber(extenCandidate);
     }
 
@@ -220,7 +283,7 @@ function handleManagerEvent(event) {
     logCallSummary(normalized.linkedid);
     notifyRedirectStasisEarlyEnd(normalized);
     lifecycleEvents.emit("manager-event", normalized);
-    notifyLaravel(normalized);
+    notifyLaravelV2(normalized);
 }
 
 function normalizeEventName(event) {
@@ -247,6 +310,13 @@ function normalizeRawEvent(event, eventName = normalizeEventName(event)) {
             "",
         destChannel: event.destchannel || event.DestChannel || "",
         dialStatus: event.dialstatus || event.DialStatus || "",
+        queue: event.queue || event.Queue || "",
+        extension: event.extension || event.Extension || event.exten || event.Exten || "",
+        destExtension: event.destextension || event.DestExtension || "",
+        memberName: event.membername || event.MemberName || event.interface || event.Interface || "",
+        context: event.context || event.Context || "",
+        channelStateDesc: event.channelstatedesc || event.ChannelStateDesc || "",
+        bridgeNumChannels: event.bridgenumchannels || event.BridgeNumChannels || "",
         state: event.channelstatedesc || event.ChannelStateDesc || event.state || event.State || "",
         application: event.application || event.Application || "",
         appData: event.appdata || event.AppData || "",
@@ -347,7 +417,9 @@ function updateCallSummary(event) {
     switch (event.event) {
         case "dialbegin":
             call.from = call.from || event.caller || "";
-            call.to = call.to || event.destination || "";
+            if (!isBridgeLegChannel(event.destChannel) && !isBridgeLegChannel(event.channel)) {
+                call.to = call.to || event.destination || "";
+            }
             break;
         case "dialend":
             if (event.dialStatus) {
@@ -490,6 +562,8 @@ function buildCallResult(call) {
 }
 
 function getStatus() {
+    const parsed = parseAsteriskVersion(amiAsteriskRawVersion);
+
     return {
         enabled: env.pbxAmiEnabled,
         started,
@@ -498,6 +572,12 @@ function getStatus() {
         port: env.pbxAmiPort,
         username: env.pbxAmiUsername,
         outboundEnabled: env.trunkOutboundEnabled,
+        configuredAnswerMode: env.pbxAnswerMode,
+        asteriskVersion: parsed.parsedVersion,
+        asteriskRawVersion: parsed.raw,
+        asteriskDetectedAt: amiAsteriskDetectedAt,
+        activeCallsCount: callState.getActiveCount(),
+        trackedCallsCount: callsByLinkedId.size,
         lastAmiEventTime,
         lastAmiError,
     };
@@ -522,6 +602,7 @@ function getCallsSummary() {
             hangupCause: call.hangupCause,
             hangupText: call.hangupText,
             result: call.result,
+            primaryChannel: primaryCallChannel(call) || null,
             channels: [...call.channels],
             totalEvents: call.events.length,
         }))
@@ -744,20 +825,31 @@ async function connectCallToExtension(linkedid, extension, context = env.pbxOrig
     });
 }
 
-async function redirectCallToStasis(linkedid) {
-    validateRequired({ linkedid });
+async function redirectCallToContext(linkedid, target = {}) {
+    const context = String(target.context || "").trim();
+    const extension = String(target.extension || "").trim();
+    const priority = Number(target.priority || 1) || 1;
+    const actionPrefix = String(target.actionPrefix || "redirect_stasis").trim() || "redirect_stasis";
+    const logLabel = String(target.logLabel || "ARI Stasis").trim() || "ARI Stasis";
+    const preferAgentLeg = Boolean(target.preferAgentLeg);
+    const preferredExtension = String(target.preferredExtension || "").trim();
+
+    validateRequired({ linkedid, context, extension });
     ensureReady();
 
-    console.log("[pbx:action] redirect call to ARI Stasis requested", {
+    console.log(`[pbx:action] redirect call to ${logLabel} requested`, {
         linkedid,
-        context: env.ariStasisContext,
-        extension: env.ariStasisExtension,
-        priority: env.ariStasisPriority,
+        context,
+        extension,
+        priority,
+        ...(preferAgentLeg ? { preferAgentLeg: true, preferredExtension: preferredExtension || null } : {}),
     });
-    rememberAction(linkedid, "redirect_stasis_requested", {
-        context: env.ariStasisContext,
-        extension: env.ariStasisExtension,
-        priority: env.ariStasisPriority,
+    rememberAction(linkedid, `${actionPrefix}_requested`, {
+        context,
+        extension,
+        priority,
+        preferAgentLeg,
+        preferredExtension: preferredExtension || null,
     });
 
     const targetLinkedid = String(linkedid || "").trim();
@@ -781,11 +873,11 @@ async function redirectCallToStasis(linkedid) {
     if (isFinalCallStatus(call.status)) {
         const primary = primaryCallChannel(call);
         if (primary && !isCallPrimaryChannelHungUp(call)) {
-            console.log("[pbx:action] call status was " + call.status + " but primary channel " + primary + " is still active; proceeding with Stasis redirect");
+            console.log(`[pbx:action] call status was ${call.status} but primary channel ${primary} is still active; proceeding with ${logLabel} redirect`);
         } else {
-            const error = new Error(`La llamada PBX ya no esta activa (${call.status}). No se puede redirigir a ARI/Stasis.`);
+            const error = new Error(`La llamada PBX ya no esta activa (${call.status}). No se puede redirigir a ${logLabel}.`);
             error.status = 409;
-            rememberAction(linkedid, "redirect_stasis_rejected_final_status", {
+            rememberAction(linkedid, `${actionPrefix}_rejected_final_status`, {
                 status: call.status,
                 result: call.result,
                 channels: call.channels,
@@ -794,67 +886,279 @@ async function redirectCallToStasis(linkedid) {
         }
     }
 
-    const channel = primaryCallChannel(call);
+    const primaryChannel = primaryCallChannel(call);
+    const agentLeg = preferAgentLeg ? activeWebAgentLegChannel(call, preferredExtension) : null;
+    let channel = "";
+    let redirectMode = "caller_leg";
+    let response = null;
 
-    if (!channel) {
-        const error = new Error("PBX call has no tracked channel to redirect to ARI/Stasis");
-        error.status = 409;
-        throw error;
+    if (agentLeg?.channel) {
+        try {
+            response = await redirectChannel(agentLeg.channel, {
+                context,
+                extension,
+                priority,
+            });
+            channel = agentLeg.channel;
+            redirectMode = "agent_leg";
+            console.log(`[pbx:action] redirected web-agent leg to ${logLabel}`, {
+                linkedid,
+                channel,
+                agentExtension: agentLeg.extension,
+                context,
+                extension,
+            });
+        } catch (agentRedirectError) {
+            console.warn(`[pbx:action] web-agent leg redirect failed; falling back to caller channel`, {
+                linkedid,
+                agentChannel: agentLeg.channel,
+                primaryChannel: primaryChannel || null,
+                message: agentRedirectError.message,
+            });
+        }
     }
 
-    const response = await redirectChannel(channel, {
-        context: env.ariStasisContext,
-        extension: env.ariStasisExtension,
-        priority: env.ariStasisPriority,
-    });
+    if (!response) {
+        channel = primaryChannel;
+
+        if (!channel) {
+            const error = new Error(`PBX call has no tracked channel to redirect to ${logLabel}`);
+            error.status = 409;
+            throw error;
+        }
+
+        response = await redirectChannel(channel, {
+            context,
+            extension,
+            priority,
+        });
+        redirectMode = "caller_leg";
+    }
 
     call.answered = true;
     call.status = "ANSWER";
     call.result = "answered";
 
-    rememberAction(linkedid, "redirect_stasis_sent", {
+    rememberAction(linkedid, `${actionPrefix}_sent`, {
         channel,
-        context: env.ariStasisContext,
-        extension: env.ariStasisExtension,
-        priority: env.ariStasisPriority,
+        primaryChannel: primaryChannel || null,
+        redirectMode,
+        agentExtension: agentLeg?.extension || null,
+        context,
+        extension,
+        priority,
         response,
     });
 
     return {
         linkedid,
         channel,
+        primaryChannel: primaryChannel || null,
+        redirectMode,
+        agentExtension: agentLeg?.extension || null,
+        context,
+        extension,
+        priority,
+        response,
+    };
+}
+
+function redirectCallToStasis(linkedid) {
+    return redirectCallToContext(linkedid, {
         context: env.ariStasisContext,
         extension: env.ariStasisExtension,
         priority: env.ariStasisPriority,
-        response,
+        actionPrefix: "redirect_stasis",
+        logLabel: "ARI Stasis",
+    });
+}
+
+function redirectCallToBridge(linkedid, bridgeToken, dialContext = env.sipBridgeDialContext, options = {}) {
+    return redirectCallToContext(linkedid, {
+        context: dialContext || "ariana-sip-bridge",
+        extension: bridgeToken,
+        priority: 1,
+        actionPrefix: "redirect_stasis",
+        logLabel: "SIP Media Bridge",
+        preferAgentLeg: options.preferAgentLeg !== false,
+        preferredExtension: options.agentExtension || options.extension || "",
+    });
+}
+
+/**
+ * Finds the currently active @ariana-web-agent Local/;2 execution leg for a ringing
+ * queue call. Redirecting the `;2` leg to [ariana-sip-bridge] lets Asterisk app_queue
+ * register a real AgentConnect + single ANSWERED CDR row on Queue 650 (instead of
+ * abandoning the queue and opening a second bridge CDR row).
+ */
+function activeWebAgentLegChannel(call, preferredExtension = "") {
+    if (!call) {
+        return null;
+    }
+
+    const events = Array.isArray(call.events) ? call.events : [];
+    const hungupChannels = new Set();
+    const endedDialChannels = new Set();
+
+    for (const ev of events) {
+        const name = String(ev?.event || "").toLowerCase();
+        const ch = String(ev?.channel || "").trim();
+        const dest = String(ev?.destChannel || "").trim();
+
+        if (name === "hangup" && ch) {
+            hungupChannels.add(ch);
+        }
+        if (name === "dialend" && dest && String(ev?.dialStatus || "").toUpperCase() !== "ANSWER") {
+            endedDialChannels.add(dest);
+        }
+    }
+
+    const cleanPreferred = String(preferredExtension || "").trim();
+    const parseCandidate = (rawChannel) => {
+        const ch = String(rawChannel || "").trim();
+        const match = ch.match(/^(Local\/(\d{2,6})@ariana-web-agent-[^;]+);([12])$/i);
+        if (!match) {
+            return null;
+        }
+        const base = match[1];
+        const ext = match[2];
+        const leg1 = `${base};1`;
+        const leg2 = `${base};2`;
+
+        if (
+            hungupChannels.has(leg1) ||
+            hungupChannels.has(leg2) ||
+            endedDialChannels.has(leg1) ||
+            endedDialChannels.has(leg2)
+        ) {
+            return null;
+        }
+
+        return {
+            channel: leg2,
+            ringChannel: leg1,
+            extension: ext,
+        };
     };
+
+    const candidates = [];
+    const seen = new Set();
+
+    // Scan events newest-first so we always pick the latest live ring leg
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        const name = String(ev?.event || "").toLowerCase();
+        if (!["agentcalled", "dialbegin"].includes(name)) {
+            continue;
+        }
+        const parsed = parseCandidate(ev?.destChannel);
+        if (parsed && !seen.has(parsed.channel)) {
+            seen.add(parsed.channel);
+            candidates.push(parsed);
+        }
+    }
+
+    // Fallback: scan tracked channels newest-first
+    const channels = Array.isArray(call.channels) ? call.channels : [];
+    for (let i = channels.length - 1; i >= 0; i -= 1) {
+        const parsed = parseCandidate(channels[i]);
+        if (parsed && !seen.has(parsed.channel)) {
+            seen.add(parsed.channel);
+            candidates.push(parsed);
+        }
+    }
+
+    if (candidates.length === 0) {
+        return null;
+    }
+
+    if (cleanPreferred) {
+        const exact = candidates.find((item) => item.extension === cleanPreferred);
+        if (exact) {
+            return exact;
+        }
+    }
+
+    return candidates[0];
 }
 
 function primaryCallChannel(call) {
     if (!call) return "";
 
-    // 1. External non-local channel (e.g. PJSIP/..., SIP/..., DAHDI/...)
-    const external = (call.channels || []).find(
-        (ch) => ch && !ch.startsWith("Local/") && !ch.startsWith("UnicastRTP/")
+    const events = Array.isArray(call.events) ? call.events : [];
+    const hungupChannels = new Set();
+    const agentDestChannels = new Set();
+    const queueCallerChannels = [];
+
+    for (const ev of events) {
+        const name = String(ev?.event || "").toLowerCase();
+        const ch = String(ev?.channel || "").trim();
+        const dest = String(ev?.destChannel || "").trim();
+
+        if (name === "hangup" && ch) {
+            hungupChannels.add(ch);
+        }
+        if ((name === "agentcalled" || name === "dialbegin") && dest) {
+            agentDestChannels.add(dest);
+        }
+        if (name === "queuecallerjoin" && ch) {
+            queueCallerChannels.push(ch);
+        }
+    }
+
+    const isEligibleCaller = (ch) =>
+        Boolean(ch) &&
+        !ch.startsWith("UnicastRTP/") &&
+        !isBridgeLegChannel(ch) &&
+        classifyChannel(ch) !== "agent_leg" &&
+        !agentDestChannels.has(ch);
+
+    // 1. Live caller leg explicitly registered on QueueCallerJoin
+    for (let i = queueCallerChannels.length - 1; i >= 0; i -= 1) {
+        const ch = queueCallerChannels[i];
+        if (isEligibleCaller(ch) && !hungupChannels.has(ch)) {
+            return ch;
+        }
+    }
+
+    // 2. Canonical primaryChannel tracked by callState when still live & eligible
+    const stateCall = call.linkedid ? callState.getCall(call.linkedid) : null;
+    if (
+        stateCall?.primaryChannel &&
+        isEligibleCaller(stateCall.primaryChannel) &&
+        !hungupChannels.has(stateCall.primaryChannel)
+    ) {
+        return stateCall.primaryChannel;
+    }
+
+    const channels = Array.isArray(call.channels) ? call.channels : [];
+
+    // 3. Live external non-local channel excluding agent dial destinations and bridge legs
+    const liveExternal = channels.find(
+        (ch) => !ch.startsWith("Local/") && isEligibleCaller(ch) && !hungupChannels.has(ch)
     );
-    if (external) {
-        return external;
+    if (liveExternal) {
+        return liveExternal;
     }
 
-    // 2. Non-local dialbegin channel
-    const nonLocalDialBegin = [...call.events]
-        .reverse()
-        .find((event) => event.event === "dialbegin" && event.channel && !event.channel.startsWith("Local/"));
-    if (nonLocalDialBegin?.channel) {
-        return nonLocalDialBegin.channel;
+    // 4. Live eligible channel (e.g. Local/*@simulador-cola;2 or Local trunk)
+    const liveEligible = channels.find((ch) => isEligibleCaller(ch) && !hungupChannels.has(ch));
+    if (liveEligible) {
+        return liveEligible;
     }
 
-    // 3. Fallback
-    const dialBegin = [...call.events]
-        .reverse()
-        .find((event) => event.event === "dialbegin" && event.channel);
+    // 5. Fallback for synthetic calls or tests without active channels
+    const anyQueueJoin = queueCallerChannels[queueCallerChannels.length - 1];
+    if (anyQueueJoin && isEligibleCaller(anyQueueJoin)) {
+        return anyQueueJoin;
+    }
 
-    return dialBegin?.channel || call.channels[0] || "";
+    const anyExternal = channels.find((ch) => !ch.startsWith("Local/") && isEligibleCaller(ch));
+    if (anyExternal) {
+        return anyExternal;
+    }
+
+    return channels.find(isEligibleCaller) || channels[0] || "";
 }
 
 function isFinalCallStatus(status) {
@@ -1140,6 +1444,134 @@ function notifyLaravel(event) {
     });
 }
 
+function notifyLaravelV2(event) {
+    if (!event || !event.linkedid) {
+        return;
+    }
+
+    const metadata = resolveEventMetadata(event);
+    const isOutbound = Boolean(metadata && metadata.direction === "outbound");
+    const decision = callState.processEvent(event, { isOutbound });
+
+    if (!decision || !decision.call) {
+        return;
+    }
+
+    const latestAgentChannel =
+        decision.call.agentChannels && decision.call.agentChannels.size > 0
+            ? Array.from(decision.call.agentChannels).slice(-1)[0]
+            : null;
+    const auditChannel = decision.call.primaryChannel || event.channel || null;
+    const auditDstChannel = String(event.destChannel || latestAgentChannel || "").trim() || null;
+
+    if (decision.isTerminal) {
+        auditLog.record({
+            category: "call",
+            type: decision.call.status,
+            linkedid: decision.call.linkedid,
+            channel: auditChannel,
+            dstChannel: auditDstChannel,
+            queue: decision.call.queue,
+            caller: decision.call.callerNumber,
+            agentExtension: decision.call.answeredExtension || decision.call.targetExtension || null,
+            outcome: decision.reason,
+            summary: `Terminal ${decision.call.status} (${auditChannel || "no-channel"})`,
+        });
+    } else if (decision.emit) {
+        auditLog.record({
+            category: "call",
+            type: decision.emitEventName,
+            linkedid: decision.call.linkedid,
+            channel: auditChannel,
+            dstChannel: auditDstChannel,
+            queue: decision.call.queue,
+            caller: decision.call.callerNumber,
+            agentExtension: decision.call.answeredExtension || decision.call.targetExtension || null,
+            outcome: decision.call.status,
+            summary: decision.reason,
+        });
+    }
+
+    if (!decision.emit || !env.laravelTrunkEventsEnabled) {
+        return;
+    }
+
+    const stateCall = decision.call;
+    const legacyCall = callsByLinkedId.get(event.linkedid);
+    const mappedStatus =
+        stateCall.status === "ENDED"
+            ? "HANGUP"
+            : stateCall.status === "ABANDONED"
+                ? "ABANDONED"
+                : stateCall.status === "ANSWERED"
+                    ? "ANSWER"
+                    : stateCall.status;
+
+    const callbackEvent = {
+        ...event,
+        event: decision.emitEventName || event.event,
+        timestamp: event.time,
+        occurred_at: event.time,
+        queue: event.queue || stateCall.queue || "",
+    };
+
+    const callbackSummary = {
+        linkedid: stateCall.linkedid,
+        firstEventTime: stateCall.firstEventAt,
+        lastEventTime: stateCall.lastEventAt,
+        queueJoinedAt: stateCall.queueJoinedAt,
+        ringStartedAt: stateCall.ringStartedAt,
+        answeredAt: stateCall.answeredAt,
+        endedAt: stateCall.endedAt,
+        from: (legacyCall && legacyCall.from) || stateCall.callerNumber || event.caller || "",
+        to: (legacyCall && legacyCall.to) || stateCall.targetExtension || stateCall.queue || event.destination || "",
+        callerName: (legacyCall && legacyCall.callerName) || stateCall.callerName || event.callerName || "",
+        queue: stateCall.queue || "",
+        channel: auditChannel || "",
+        dstChannel: auditDstChannel || "",
+        status: mappedStatus,
+        answered: Boolean(stateCall.answered),
+        bridged: Boolean(stateCall.bridged),
+        hangupCause: stateCall.hangupCause || "",
+        hangupText: stateCall.hangupText || "",
+        result: mappedStatus.toLowerCase(),
+    };
+
+    const payload = {
+        ...(metadata || {}),
+        linkedid: stateCall.linkedid,
+        event_type: mappedStatus,
+        is_terminal_event: Boolean(decision.isTerminal),
+        occurred_at: event.time,
+        event: callbackEvent,
+        summary: callbackSummary,
+        source: "ariana-asterisk-pbx",
+    };
+
+    if (env.pbxLogLaravelCallbacks) {
+        console.log("[pbx:laravel:v2] enqueueing trunk event", {
+            linkedid: stateCall.linkedid,
+            event: callbackEvent.event,
+            status: mappedStatus,
+            dedupeKey: decision.dedupeKey,
+            isTerminal: decision.isTerminal,
+        });
+    }
+
+    laravelService
+        .sendTrunkCallEvent(payload, {
+            linkedid: stateCall.linkedid,
+            dedupeKey: decision.dedupeKey,
+        })
+        .catch((error) => {
+            console.error("[pbx:laravel:v2] failed to enqueue trunk event", {
+                linkedid: stateCall.linkedid,
+                event: callbackEvent.event,
+                message: error.message,
+            });
+        });
+}
+
 function resolveEventMetadata(event) {
     for (const resolver of eventMetadataResolvers) {
         try {
@@ -1332,7 +1764,18 @@ function isNonTerminalHangupEvent(event, call) {
     }
 
     const channel = String(event.channel || "");
-    if (channel.startsWith("Local/") || channel.startsWith("UnicastRTP/")) {
+    const kind = classifyChannel(channel, event.context);
+    const primary = primaryCallChannel(call);
+
+    if (kind === "internal_media" || channel.startsWith("UnicastRTP/")) {
+        return true;
+    }
+
+    if (kind === "agent_leg" || kind === "bridge_leg") {
+        return true;
+    }
+
+    if (channel.startsWith("Local/") && (!primary || channel !== primary)) {
         return true;
     }
 
@@ -1342,7 +1785,6 @@ function isNonTerminalHangupEvent(event, call) {
 
     const actions = actionsByLinkedId.get(event.linkedid) || [];
     const redirectSent = actions.some((item) => item.action === "connect_extension_redirect_sent");
-    const primary = primaryCallChannel(call);
 
     if (redirectSent && primary && channel && channel !== primary) {
         return true;
@@ -1659,17 +2101,19 @@ function ensureAmiInstance() {
 }
 
 async function pauseQueueMember(arg1, arg2, arg3, arg4) {
-    let extension, paused, reason, queue;
+    let extension, paused, reason, queue, force;
     if (arg1 && typeof arg1 === "object" && !Array.isArray(arg1)) {
         extension = arg1.extension;
         paused = arg1.paused ?? true;
         reason = arg1.reason || "";
         queue = arg1.queue || "";
+        force = Boolean(arg1.force);
     } else {
         extension = arg1;
         paused = arg2 ?? true;
         reason = arg3 || "";
         queue = arg4 || "";
+        force = false;
     }
 
     validateRequired({ extension });
@@ -1677,55 +2121,48 @@ async function pauseQueueMember(arg1, arg2, arg3, arg4) {
 
     const cleanExt = extractExtensionNumber(extension) || String(extension).trim();
     const isPaused = Boolean(paused);
-    const pauseFlag = isPaused ? "1" : "0";
     const pauseReason = String(reason || (isPaused ? "paused_by_eva" : "available")).trim();
+    const targetQueue = String(queue || "650").trim();
 
-    console.log("[pbx:queue] queue pause requested", {
+    const result = await queuePresence.setMemberPaused({
+        queue: targetQueue,
         extension: cleanExt,
         paused: isPaused,
         reason: pauseReason,
-        queue: queue || "all",
+        force,
+        runAmiAction,
+        fetchQueueStatus: (q) => getQueueStatus(q, { timeoutMs: 1200 }),
     });
 
-    const candidates = [
-        `Local/${cleanExt}@from-queue/n`,
-        `Local/${cleanExt}@from-queue`,
-        `Local/${cleanExt}@from-internal/n`,
-        cleanExt,
-        `PJSIP/${cleanExt}`,
-    ];
-
-    const results = [];
-    for (const iface of candidates) {
-        try {
-            const action = {
-                Action: "QueuePause",
-                Interface: iface,
-                Paused: pauseFlag,
-                Reason: pauseReason,
-            };
-            if (queue) {
-                action.Queue = String(queue).trim();
-            }
-            const response = await runAmiAction(action);
-            results.push({ interface: iface, ok: true, response });
-        } catch (err) {
-            results.push({ interface: iface, ok: false, error: err.message });
-        }
+    if (!result.skipped) {
+        console.log("[pbx:queue] queue pause applied", {
+            extension: cleanExt,
+            paused: isPaused,
+            reason: pauseReason,
+            queue: targetQueue,
+            ok: Boolean(result.ok),
+            interface: result.interface || null,
+        });
     }
 
-    try {
-        await runAmiAction({
-            Action: "DBPut",
-            Family: "eva_presence",
-            Key: cleanExt,
-            Val: isPaused ? "0" : "1",
-        });
-    } catch (dbErr) {
-        console.warn("[pbx:queue] DBPut eva_presence failed", {
-            extension: cleanExt,
-            error: dbErr.message,
-        });
+    const results = result.ok
+        ? [{ interface: result.interface || null, ok: true, skipped: Boolean(result.skipped), response: result.response }]
+        : (result.attempts || []).map((a) => ({ interface: a.interface, ok: false, error: a.error }));
+
+    if (!result.skipped && result.ok) {
+        try {
+            await runAmiAction({
+                Action: "DBPut",
+                Family: "eva_presence",
+                Key: cleanExt,
+                Val: isPaused ? "0" : "1",
+            });
+        } catch (dbErr) {
+            console.warn("[pbx:queue] DBPut eva_presence failed", {
+                extension: cleanExt,
+                error: dbErr.message,
+            });
+        }
     }
 
     return {
@@ -1733,6 +2170,7 @@ async function pauseQueueMember(arg1, arg2, arg3, arg4) {
         paused: isPaused,
         reason: pauseReason,
         queue: queue || "all",
+        skipped: Boolean(result.skipped),
         results,
     };
 }
@@ -1744,6 +2182,32 @@ function registerActiveExtensionChecker(fn) {
         activeExtensionChecker = fn;
     }
 }
+
+function setCallAnsweredExtension(linkedid, nextExtension = null) {
+    const key = String(linkedid || "").trim();
+    if (!key) return false;
+    const cleanExt = extractExtensionNumber(nextExtension) || null;
+    let updated = false;
+
+    const stateCall = callState.getCall(key);
+    if (stateCall) {
+        stateCall.answeredExtension = cleanExt;
+        updated = true;
+    }
+
+    const tracked = callsByLinkedId.get(key);
+    if (tracked) {
+        tracked.answeredExtension = cleanExt;
+        if (cleanExt) {
+            tracked.agentExtension = cleanExt;
+        }
+        updated = true;
+    }
+
+    return updated;
+}
+
+const TERMINAL_CALL_STATES = new Set(["ENDED", "ABANDONED", "CANCELLED", "NOANSWER", "BUSY", "FAILED"]);
 
 function isExtensionBusyLocally(extension) {
     const clean = extractExtensionNumber(extension);
@@ -1757,103 +2221,320 @@ function isExtensionBusyLocally(extension) {
         } catch (_) {}
     }
 
-    const now = Date.now();
-    for (const call of callsByLinkedId.values()) {
-        const status = String(call.status || "").toUpperCase();
-        if (status === "ANSWER" || status === "ANSWERED" || status === "RINGING" || status === "IN_PROGRESS") {
-            const eventAgeMs = call.lastEventTime ? (now - new Date(call.lastEventTime).getTime()) : Infinity;
-            if (eventAgeMs > 60000) {
-                continue;
-            }
-
-            if (call.agentExtension && extractExtensionNumber(call.agentExtension) === clean) {
-                return true;
-            }
-            if (Array.isArray(call.channels)) {
-                for (const ch of call.channels) {
-                    if (String(ch).includes(`/${clean}@`) || String(ch).includes(`/${clean}-`)) {
-                        return true;
-                    }
-                }
-            }
+    for (const call of callState.getAllCalls()) {
+        if (!call || TERMINAL_CALL_STATES.has(String(call.status || "").toUpperCase())) {
+            continue;
+        }
+        if (call.status !== "ANSWERED" && !call.answered) {
+            continue;
+        }
+        const answeredExt = extractExtensionNumber(call.answeredExtension);
+        if (answeredExt && answeredExt === clean) {
+            return true;
         }
     }
 
     return false;
 }
 
-async function syncQueuePresence({ online_extensions = [], all_extensions = [], queue = "650" }) {
+async function syncQueuePresence({ online_extensions = [], all_extensions = [], queue = "650", force = false }) {
     ensureReady();
 
-    const cleanOnline = (Array.isArray(online_extensions) ? online_extensions : [])
+    const cleanAllInput = (Array.isArray(all_extensions) ? all_extensions : [])
         .map((ext) => extractExtensionNumber(ext))
         .filter(Boolean);
+    const resolvedAll = cleanAllInput.length > 0 ? cleanAllInput : ["801", "802", "803", "804"];
 
-    let cleanAll = (Array.isArray(all_extensions) ? all_extensions : [])
-        .map((ext) => extractExtensionNumber(ext))
-        .filter(Boolean);
-
-    if (cleanAll.length === 0) {
-        cleanAll = ["801", "802", "803", "804"];
-    }
-
-    for (const onExt of cleanOnline) {
-        if (!cleanAll.includes(onExt)) {
-            cleanAll.push(onExt);
-        }
-    }
-
-    console.log("[pbx:queue] syncing queue presence", {
+    const summary = await queuePresence.syncDelta({
         queue,
-        online: cleanOnline,
-        all: cleanAll,
+        onlineExtensions: online_extensions,
+        allExtensions: resolvedAll,
+        force: Boolean(force),
+        isExtensionBusy: isExtensionBusyLocally,
+        runAmiAction,
+        fetchQueueStatus: (targetQueue) => getQueueStatus(targetQueue),
     });
 
-    const results = [];
-    for (const ext of cleanAll) {
-        let isOnline = cleanOnline.includes(ext);
-
-        if (isOnline && isExtensionBusyLocally(ext)) {
-            console.log("[pbx:queue] keeping extension paused during active call/media session", {
-                extension: ext,
-                queue,
-            });
-            isOnline = false;
-        }
-
-        try {
-            const res = await pauseQueueMember({
-                extension: ext,
-                paused: !isOnline,
-                reason: isOnline ? "online_eva" : "in_call_eva",
-                queue,
-            });
-            results.push({ extension: ext, isOnline, ok: true, details: res });
-        } catch (err) {
-            results.push({ extension: ext, isOnline, ok: false, error: err.message });
-        }
+    if (summary.changedCount > 0) {
+        auditLog.record({
+            category: "queue",
+            type: "presence_delta",
+            queue: summary.queue,
+            outcome: "synced",
+            summary: `Updated ${summary.changedCount} members, skipped ${summary.skippedCount} unchanged`,
+        });
     }
 
-    return {
-        queue,
-        online: cleanOnline,
-        all: cleanAll,
-        results,
-    };
+    return summary;
 }
 
-async function getQueueStatus(queue = "") {
-    ensureReady();
-    const action = { Action: "QueueStatus" };
-    if (queue) {
-        action.Queue = String(queue).trim();
+function describeMemberDeviceStatus(statusCode) {
+    const code = Number(statusCode);
+    const map = {
+        0: "UNKNOWN",
+        1: "NOT_INUSE",
+        2: "INUSE",
+        3: "BUSY",
+        4: "INVALID",
+        5: "UNAVAILABLE",
+        6: "RINGING",
+        7: "RINGINUSE",
+        8: "ONHOLD",
+    };
+
+    return map[code] || String(statusCode ?? "UNKNOWN");
+}
+
+function parseCommandOutputText(response) {
+    if (!response) return "";
+    if (typeof response === "string") return response;
+    if (Array.isArray(response)) return response.join(" ");
+    const candidate = response.output || response.content || response.data || response.response || "";
+    if (Array.isArray(candidate)) return candidate.join(" ");
+    return String(candidate || "");
+}
+
+async function probeAmiAsteriskVersion() {
+    if (!ami || !connected) {
+        return null;
     }
-    return runAmiAction(action);
+
+    let rawCandidate = "";
+    try {
+        const coreSettings = await runAmiAction({ Action: "CoreSettings" });
+        rawCandidate = String(
+            coreSettings?.asteriskversion ||
+                coreSettings?.AsteriskVersion ||
+                coreSettings?.coreversion ||
+                ""
+        ).trim();
+    } catch (_err) {
+        rawCandidate = "";
+    }
+
+    if (!rawCandidate) {
+        try {
+            const cmdRes = await runAmiAction({
+                Action: "Command",
+                Command: "core show version",
+            });
+            rawCandidate = parseCommandOutputText(cmdRes).trim();
+        } catch (_err) {
+            rawCandidate = "";
+        }
+    }
+
+    if (!rawCandidate) {
+        return null;
+    }
+
+    const parsed = parseAsteriskVersion(rawCandidate);
+    if (parsed.detected) {
+        amiAsteriskRawVersion = parsed.raw;
+        amiAsteriskDetectedAt = new Date().toISOString();
+        console.log("[pbx] Asterisk version detected via AMI", {
+            version: parsed.parsedVersion,
+            raw: parsed.raw,
+        });
+    }
+
+    return parsed;
+}
+
+function collectQueueStatusFromAmi(amiClient, queue = "", timeoutMs = 2500) {
+    const cleanQueue = String(queue || "").trim();
+    const actionId = `qs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const expectedActionIds = new Set([actionId]);
+    // asterisk-manager reads lowercase `action.actionid` and returns the final sent ActionID
+    const action = {
+        Action: "QueueStatus",
+        actionid: actionId,
+        ...(cleanQueue ? { Queue: cleanQueue } : {}),
+    };
+
+    return new Promise((resolve, reject) => {
+        const params = [];
+        const members = [];
+        const entries = [];
+        const events = [];
+        let settled = false;
+        let timer = null;
+        let actionAck = null;
+
+        const finish = (timedOut = false) => {
+            if (settled) return;
+            settled = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (typeof amiClient.removeListener === "function") {
+                amiClient.removeListener("managerevent", onManagerEvent);
+            } else if (typeof amiClient.off === "function") {
+                amiClient.off("managerevent", onManagerEvent);
+            }
+
+            const snapshot = {
+                ok: true,
+                queue: cleanQueue || null,
+                collectedAt: new Date().toISOString(),
+                timedOut,
+                response: actionAck,
+                params,
+                members,
+                entries,
+                events,
+            };
+            resolve(snapshot);
+        };
+
+        const onManagerEvent = (rawEv = {}) => {
+            const evActionId = String(rawEv.actionid || rawEv.ActionID || "").trim();
+            if (!evActionId || !expectedActionIds.has(evActionId)) {
+                return;
+            }
+
+            const evName = normalizeEventName(rawEv);
+            const evQueue = String(rawEv.queue || rawEv.Queue || cleanQueue || "").trim();
+
+            if (evName === "queueparams") {
+                const paramItem = {
+                    queue: evQueue,
+                    max: Number(rawEv.max ?? rawEv.Max ?? 0),
+                    calls: Number(rawEv.calls ?? rawEv.Calls ?? 0),
+                    holdTime: Number(rawEv.holdtime ?? rawEv.Holdtime ?? rawEv.HoldTime ?? 0),
+                    talkTime: Number(rawEv.talktime ?? rawEv.TalkTime ?? 0),
+                    completed: Number(rawEv.completed ?? rawEv.Completed ?? 0),
+                    abandoned: Number(rawEv.abandoned ?? rawEv.Abandoned ?? 0),
+                    serviceLevel: Number(rawEv.servicelevel ?? rawEv.ServiceLevel ?? 0),
+                    serviceLevelPerf: Number(rawEv.servicelevelperf ?? rawEv.ServicelevelPerf ?? 0),
+                    strategy: String(rawEv.strategy || rawEv.Strategy || "").trim(),
+                };
+                params.push(paramItem);
+                events.push({ Event: "QueueParams", Queue: evQueue, ...paramItem });
+                return;
+            }
+
+            if (evName === "queuemember") {
+                const iface = String(
+                    rawEv.location || rawEv.Location || rawEv.interface || rawEv.Interface || ""
+                ).trim();
+                const stateIface = String(rawEv.stateinterface || rawEv.StateInterface || iface).trim();
+                const statusCode = Number(rawEv.status ?? rawEv.Status ?? 0);
+                const paused = ["1", "true", "yes"].includes(
+                    String(rawEv.paused ?? rawEv.Paused ?? "0").trim().toLowerCase()
+                );
+                const inCall = ["1", "true", "yes"].includes(
+                    String(rawEv.incall ?? rawEv.InCall ?? "0").trim().toLowerCase()
+                );
+                const memberName = String(rawEv.name || rawEv.Name || iface).trim();
+                const memberItem = {
+                    queue: evQueue,
+                    name: memberName,
+                    extension: extractExtensionNumber(iface || stateIface || memberName),
+                    interface: iface,
+                    stateInterface: stateIface,
+                    membership: String(rawEv.membership || rawEv.Membership || "").trim(),
+                    penalty: Number(rawEv.penalty ?? rawEv.Penalty ?? 0),
+                    paused,
+                    pausedReason: String(rawEv.pausedreason || rawEv.PausedReason || "").trim(),
+                    status: Number.isFinite(statusCode) ? statusCode : 0,
+                    statusLabel: describeMemberDeviceStatus(statusCode),
+                    inCall,
+                    callsTaken: Number(rawEv.callstaken ?? rawEv.CallsTaken ?? 0),
+                    lastCall: Number(rawEv.lastcall ?? rawEv.LastCall ?? 0),
+                };
+                members.push(memberItem);
+                events.push({
+                    Event: "QueueMember",
+                    Queue: evQueue,
+                    Name: memberItem.name,
+                    Interface: iface,
+                    Location: iface,
+                    StateInterface: stateIface,
+                    Membership: memberItem.membership,
+                    Paused: paused ? "1" : "0",
+                    PausedReason: memberItem.pausedReason,
+                    Status: String(memberItem.status),
+                    InCall: inCall ? "1" : "0",
+                    CallsTaken: String(memberItem.callsTaken),
+                    LastCall: String(memberItem.lastCall),
+                });
+                return;
+            }
+
+            if (evName === "queueentry") {
+                const entryItem = {
+                    queue: evQueue,
+                    position: Number(rawEv.position ?? rawEv.Position ?? 0),
+                    channel: String(rawEv.channel || rawEv.Channel || "").trim(),
+                    uniqueid: String(rawEv.uniqueid || rawEv.Uniqueid || "").trim(),
+                    callerIdNum: String(rawEv.calleridnum || rawEv.CallerIDNum || "").trim(),
+                    callerIdName: String(rawEv.calleridname || rawEv.CallerIDName || "").trim(),
+                    connectedLineNum: String(rawEv.connectedlinenum || rawEv.ConnectedLineNum || "").trim(),
+                    waitSeconds: Number(rawEv.wait ?? rawEv.Wait ?? 0),
+                };
+                entries.push(entryItem);
+                events.push({ Event: "QueueEntry", Queue: evQueue, ...entryItem });
+                return;
+            }
+
+            if (evName === "queuestatuscomplete") {
+                events.push({ Event: "QueueStatusComplete", Queue: evQueue });
+                finish(false);
+            }
+        };
+
+        amiClient.on("managerevent", onManagerEvent);
+
+        timer = setTimeout(() => {
+            finish(true);
+        }, Math.max(200, Number(timeoutMs) || 2500));
+
+        const sentId = amiClient.action(action, (error, response) => {
+            if (error) {
+                if (!settled) {
+                    settled = true;
+                    if (timer) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    if (typeof amiClient.removeListener === "function") {
+                        amiClient.removeListener("managerevent", onManagerEvent);
+                    } else if (typeof amiClient.off === "function") {
+                        amiClient.off("managerevent", onManagerEvent);
+                    }
+                    reject(error);
+                }
+                return;
+            }
+            if (response && (response.actionid || response.ActionID)) {
+                expectedActionIds.add(String(response.actionid || response.ActionID).trim());
+            }
+            actionAck = response;
+        });
+
+        if (sentId !== undefined && sentId !== null && String(sentId).trim() !== "") {
+            expectedActionIds.add(String(sentId).trim());
+        }
+    });
+}
+
+async function getQueueStatus(queue = "", options = {}) {
+    ensureReady();
+    const snapshot = await collectQueueStatusFromAmi(ami, queue, options.timeoutMs || 2500);
+    lastQueueStatusSnapshot = snapshot;
+    return snapshot;
+}
+
+function getCachedQueueSnapshot() {
+    return lastQueueStatusSnapshot;
 }
 
 module.exports = {
     start,
     stop,
+    restart,
     getStatus,
     getCallEvents,
     getCallsSummary,
@@ -1863,6 +2544,7 @@ module.exports = {
     hangupCall,
     connectCallToExtension,
     redirectCallToStasis,
+    redirectCallToBridge,
     onRedirectStasisEarlyEnd,
     onManagerEvent,
     registerEventMetadataResolver,
@@ -1874,11 +2556,21 @@ module.exports = {
     pauseQueueMember,
     syncQueuePresence,
     registerActiveExtensionChecker,
+    setCallAnsweredExtension,
     isExtensionBusyLocally,
     getQueueStatus,
+    getCachedQueueSnapshot,
+    probeAmiAsteriskVersion,
     extractExtensionNumber,
     __test: {
         updateCallSummary,
+        collectQueueStatusFromAmi,
+        primaryCallChannel,
+        activeWebAgentLegChannel,
+        setAmiAsteriskVersionForTest(raw) {
+            amiAsteriskRawVersion = raw || null;
+            amiAsteriskDetectedAt = raw ? new Date().toISOString() : null;
+        },
         resetCallTracking() {
             callEvents.length = 0;
             callsByLinkedId.clear();
