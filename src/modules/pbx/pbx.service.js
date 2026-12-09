@@ -1450,9 +1450,7 @@ function notifyLaravelV2(event) {
     }
 
     const metadata = resolveEventMetadata(event);
-    const isOutbound = Boolean(
-        metadata && String(metadata.direction || "").trim().toLowerCase() === "outbound"
-    );
+    const isOutbound = Boolean(metadata && metadata.direction === "outbound");
     const decision = callState.processEvent(event, { isOutbound });
 
     if (!decision || !decision.call) {

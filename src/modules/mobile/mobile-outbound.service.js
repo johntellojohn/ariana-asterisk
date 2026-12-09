@@ -244,7 +244,7 @@ class MobileOutboundService {
         const resolvedTenant = call.tenant || this.env.laravelTenantDatabase || undefined;
 
         return {
-            direction: "OUTBOUND",
+            direction: "outbound",
             client_source: "mobile",
             client_type: "mobile",
             outbound_call_id: call.outboundCallId,
