@@ -889,7 +889,7 @@ function handleRtpPacket(session, packet) {
     session.rtpPacketsReceived += 1;
     session.updatedAt = new Date().toISOString();
 
-    const pcm48 = decodeUlawPayloadToPcm48(rtp.payload);
+    const pcm48 = decodeUlawPayloadToPcm48(rtp.payload, session.codecState);
 
     if (disconnectToneDetector && typeof disconnectToneDetector.track === "function") {
         const frame = disconnectToneDetector.createFrame(pcm48);
