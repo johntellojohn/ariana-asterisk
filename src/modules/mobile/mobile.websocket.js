@@ -3,7 +3,7 @@ const WebSocket = require("ws");
 const mobileMediaService = require("./mobile-media.service");
 
 function attachMobileWebSocketServer(server) {
-    const wss = new WebSocket.Server({ noServer: true });
+    const wss = new WebSocket.Server({ noServer: true, perMessageDeflate: false });
 
     server.on("upgrade", (request, socket, head) => {
         const url = new URL(request.url || "", "http://localhost");
@@ -13,9 +13,17 @@ function attachMobileWebSocketServer(server) {
             return;
         }
 
+        if (typeof socket.setNoDelay === "function") {
+            socket.setNoDelay(true);
+        }
+
         const linkedid = decodeURIComponent(match[1]);
 
         wss.handleUpgrade(request, socket, head, (ws) => {
+            if (ws._socket && typeof ws._socket.setNoDelay === "function") {
+                ws._socket.setNoDelay(true);
+            }
+
             mobileMediaService.attachAgentWebSocket(linkedid, ws, {
                 key: url.searchParams.get("key") || "",
                 agentId: url.searchParams.get("agent_id") || null,
