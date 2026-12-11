@@ -13,6 +13,7 @@ const {
     buildRtpPacket,
     decodeUlawPayloadToPcm48,
     pcm48BufferToUlawPayloads,
+    ulawBufferToPayloads,
 } = require("../ari/rtp-media");
 
 const mobileSessionsById = new Map();
@@ -211,8 +212,11 @@ function registerPendingMediaSession(linkedid, options = {}) {
         codecState: {
             downsampleRemainder: new Int16Array(0),
             ulawRemainder: Buffer.alloc(0),
+            prevUlawDecodeSample: null,
+            agentUlawDecodeState: { prevUlawDecodeSample: null },
         },
         agentWs: null,
+        agentCodec: "pcm48",
         wsKey: access.key,
         activeAgentId: agentId,
         sessionAgentKey,
@@ -512,7 +516,11 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
         session.wsPingTimer = null;
     }
 
+    const requestedCodec = String(options.codec || "").trim().toLowerCase();
+    const negotiatedCodec = requestedCodec === "ulaw" ? "ulaw" : "pcm48";
+
     session.agentWs = ws;
+    session.agentCodec = negotiatedCodec;
     session.activeAgentId = agentId || null;
     session.sessionAgentKey = sessionAgentKey;
     session.clientType = "mobile";
@@ -520,10 +528,27 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
     session.updatedAt = new Date().toISOString();
     session.disconnectToneArmed = false;
     session.disconnectToneClosed = false;
+    session.codecState = {
+        downsampleRemainder: new Int16Array(0),
+        ulawRemainder: Buffer.alloc(0),
+        prevUlawDecodeSample: null,
+        agentUlawDecodeState: { prevUlawDecodeSample: null },
+    };
     disconnectToneDetector.reset(session);
 
     if (session.recording) {
         session.recording.agentId = session.activeAgentId;
+    }
+
+    if (session.agentCodec === "ulaw" && ws.readyState === 1) {
+        try {
+            ws.send(JSON.stringify({
+                type: "audio_config",
+                codec: "ulaw",
+                sampleRate: 8000,
+                frameMs: env.ariExternalMediaFrameMs,
+            }));
+        } catch (_) {}
     }
 
     console.log("[mobile:media] mobile agent websocket connected", {
@@ -531,6 +556,7 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
         agentId: session.activeAgentId,
         sessionAgentKey: session.sessionAgentKey,
         clientType: "mobile",
+        agentCodec: session.agentCodec,
     });
 
     session.wsPingTimer = setInterval(() => {
@@ -551,6 +577,10 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
         }
 
         const buffer = Buffer.isBuffer(message) ? message : Buffer.from(message);
+        if (session.agentCodec === "ulaw") {
+            sendAgentUlawToAsterisk(session, buffer);
+            return;
+        }
         sendAgentAudioToAsterisk(session, buffer);
     });
 
@@ -924,9 +954,18 @@ function handleRtpPacket(session, packet) {
     session.rtpPacketsReceived += 1;
     session.updatedAt = new Date().toISOString();
 
-    const pcm48 = decodeUlawPayloadToPcm48(rtp.payload, session.codecState);
+    const isUlawClient = session.agentCodec === "ulaw";
+    const needsPcm48 = Boolean(
+        !isUlawClient ||
+            session.recording ||
+            env.trunkHumanDisconnectToneEnabled
+    );
 
-    if (disconnectToneDetector && typeof disconnectToneDetector.track === "function") {
+    const pcm48 = needsPcm48
+        ? decodeUlawPayloadToPcm48(rtp.payload, session.codecState)
+        : null;
+
+    if (pcm48 && disconnectToneDetector && typeof disconnectToneDetector.track === "function") {
         const frame = disconnectToneDetector.createFrame(pcm48);
         const result = disconnectToneDetector.track(session, pcm48, frame, {
             enabled: Boolean(env.trunkHumanDisconnectToneEnabled),
@@ -942,7 +981,7 @@ function handleRtpPacket(session, packet) {
         }
     }
 
-    if (session.recording) {
+    if (session.recording && pcm48) {
         session.recording.recordCustomerPcm(pcm48, {
             sampleRate: 48000,
             channelCount: 1,
@@ -954,7 +993,7 @@ function handleRtpPacket(session, packet) {
     }
 
     try {
-        session.agentWs.send(pcm48, { binary: true });
+        session.agentWs.send(isUlawClient ? rtp.payload : pcm48, { binary: true });
         session.browserFramesSent += 1;
     } catch (error) {
         session.lastError = error.message;
@@ -987,6 +1026,42 @@ function sendAgentAudioToAsterisk(session, pcm48Buffer) {
 
     const frameSamples = Math.max(1, Math.round((8000 * env.ariExternalMediaFrameMs) / 1000));
     const payloads = pcm48BufferToUlawPayloads(pcm48Buffer, session.codecState, frameSamples);
+
+    if (payloads.length > 0) {
+        enqueueRtpPayloads(session, payloads);
+        startRtpSendTimer(session);
+    }
+}
+
+function sendAgentUlawToAsterisk(session, ulawBuffer) {
+    session.agentFramesReceived += 1;
+    session.updatedAt = new Date().toISOString();
+
+    if (session.agentFramesReceived === 1) {
+        console.log("[mobile:media] first mobile audio frame received", {
+            linkedid: session.linkedid,
+            codec: "ulaw",
+            bytes: ulawBuffer.length,
+            hasRtpDestination: Boolean(session.remoteRtp),
+        });
+    }
+
+    if (session.recording) {
+        const decodeState = session.codecState?.agentUlawDecodeState || null;
+        const agentPcm48 = decodeUlawPayloadToPcm48(ulawBuffer, decodeState);
+        session.recording.recordAgentPcm(agentPcm48, {
+            sampleRate: 48000,
+            channelCount: 1,
+        });
+    }
+
+    if (!session.rtpSocket || !session.remoteRtp) {
+        session.agentFramesDroppedNoRtp += 1;
+        return;
+    }
+
+    const frameSamples = Math.max(1, Math.round((8000 * env.ariExternalMediaFrameMs) / 1000));
+    const payloads = ulawBufferToPayloads(ulawBuffer, session.codecState, frameSamples);
 
     if (payloads.length > 0) {
         enqueueRtpPayloads(session, payloads);
@@ -1170,6 +1245,7 @@ function snapshotMediaSession(session) {
         agentWebSocketUrl: session.agentWebSocketUrl,
         agentWebSocketPath: session.agentWebSocketPath,
         hasAgentWebSocket: Boolean(session.agentWs && session.agentWs.readyState === 1),
+        agentCodec: session.agentCodec || "pcm48",
         format: env.ariExternalMediaFormat,
         lastError: session.lastError,
     };
