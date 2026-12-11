@@ -234,6 +234,7 @@ function registerPendingMediaSession(linkedid, options = {}) {
         agentPaused: Boolean(options.prePaused),
         agentUnpaused: false,
         orphanWsTimer: null,
+        wsPingTimer: null,
         lastError: null,
         linkedidAliases: new Set([targetLinkedid]),
         recording: new CallRecording({
@@ -506,6 +507,11 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
         session.orphanWsTimer = null;
     }
 
+    if (session.wsPingTimer) {
+        clearInterval(session.wsPingTimer);
+        session.wsPingTimer = null;
+    }
+
     session.agentWs = ws;
     session.activeAgentId = agentId || null;
     session.sessionAgentKey = sessionAgentKey;
@@ -527,6 +533,18 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
         clientType: "mobile",
     });
 
+    session.wsPingTimer = setInterval(() => {
+        if (session.status === "closed" || session.agentWs !== ws || ws.readyState !== 1) {
+            return;
+        }
+        try {
+            ws.ping();
+        } catch (_) {}
+    }, 15000);
+    if (typeof session.wsPingTimer.unref === "function") {
+        session.wsPingTimer.unref();
+    }
+
     ws.on("message", (message, isBinary) => {
         if (!isBinary || session.status === "closed" || session.agentWs !== ws) {
             return;
@@ -537,6 +555,10 @@ function attachAgentWebSocket(linkedid, ws, options = {}) {
     });
 
     ws.on("close", (code, reason) => {
+        if (session.wsPingTimer) {
+            clearInterval(session.wsPingTimer);
+            session.wsPingTimer = null;
+        }
         if (session.agentWs === ws) {
             session.agentWs = null;
         }
@@ -570,9 +592,22 @@ async function closeMediaSession(idOrLinkedid, reason = "closed", options = {}) 
         return session ? snapshotMediaSession(session) : null;
     }
 
+    console.log("[mobile:media] closing media session", {
+        linkedid: session.linkedid,
+        reason,
+        previousStatus: session.status,
+        channelId: session.channelId || null,
+        externalChannelId: session.externalChannelId || null,
+    });
+
     if (session.orphanWsTimer) {
         clearTimeout(session.orphanWsTimer);
         session.orphanWsTimer = null;
+    }
+
+    if (session.wsPingTimer) {
+        clearInterval(session.wsPingTimer);
+        session.wsPingTimer = null;
     }
 
     session.status = "closed";
@@ -894,7 +929,7 @@ function handleRtpPacket(session, packet) {
     if (disconnectToneDetector && typeof disconnectToneDetector.track === "function") {
         const frame = disconnectToneDetector.createFrame(pcm48);
         const result = disconnectToneDetector.track(session, pcm48, frame, {
-            enabled: true,
+            enabled: Boolean(env.trunkHumanDisconnectToneEnabled),
             hasOutput: true,
         });
         if (result && result.shouldClose) {
