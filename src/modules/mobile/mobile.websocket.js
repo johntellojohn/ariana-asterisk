@@ -28,6 +28,7 @@ function attachMobileWebSocketServer(server) {
                 key: url.searchParams.get("key") || "",
                 agentId: url.searchParams.get("agent_id") || null,
                 clientType: url.searchParams.get("client_type") || "mobile",
+                codec: url.searchParams.get("codec") || "",
             });
         });
     });
