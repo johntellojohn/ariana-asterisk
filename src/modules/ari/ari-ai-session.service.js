@@ -358,6 +358,10 @@ function createAiSession(linkedid, payload = {}) {
         model: realtime.model || payload.model || env.openaiRealtimeModel,
         voice: realtime.voice || payload.voice || env.openaiRealtimeVoice,
         speed: realtimeSpeed(realtime.speed ?? payload.speed),
+        realtimeProvider: String(realtime.provider || "OPENAI").toUpperCase(),
+        realtimeEndpointUrl: String(realtime.endpoint_url || "").trim(),
+        realtimeApiToken: String(realtime.api_token || "").trim(),
+        textLlm: realtime.text_llm || null,
         language: realtime.language || payload.language || env.trunkAiLanguage,
         instructions: realtime.instructions || payload.instructions || defaultInstructions(),
         turnDetection: realtime.turn_detection || payload.turn_detection || null,
@@ -426,13 +430,51 @@ function createAiSession(linkedid, payload = {}) {
     return session;
 }
 
-async function connectRealtime(session) {
+function isVozLabSession(session) {
+    return Boolean(
+        String(session.realtimeProvider || "").toUpperCase().includes("VOZLAB") &&
+        String(session.realtimeEndpointUrl || "").trim()
+    );
+}
+
+function realtimeConnectionTarget(session) {
+    if (isVozLabSession(session)) {
+        if (!session.realtimeApiToken) {
+            throw new Error("ARIANA_VOZLAB api_token is not configured");
+        }
+
+        const url = new URL(session.realtimeEndpointUrl);
+        url.searchParams.set("model", session.model);
+
+        return {
+            url,
+            token: session.realtimeApiToken,
+            provider: "ARIANA_VOZLAB",
+        };
+    }
+
     const url = new URL("wss://api.openai.com/v1/realtime");
     url.searchParams.set("model", session.model);
 
-    session.realtimeSocket = new WebSocket(url, {
+    return {
+        url,
+        token: env.openaiApiKey,
+        provider: "OPENAI",
+    };
+}
+
+async function connectRealtime(session) {
+    const target = realtimeConnectionTarget(session);
+
+    console.log("[ari:ai] realtime websocket connecting", {
+        linkedid: session.linkedid,
+        provider: target.provider,
+        model: session.model,
+    });
+
+    session.realtimeSocket = new WebSocket(target.url, {
         headers: {
-            Authorization: `Bearer ${env.openaiApiKey}`,
+            Authorization: `Bearer ${target.token}`,
         },
     });
 
@@ -539,6 +581,14 @@ function sessionConfig(session) {
         tools: configuredTools,
         tool_choice: "auto",
         parallel_tool_calls: false,
+        ...(isVozLabSession(session)
+            ? {
+                tenant: session.tenant,
+                agent_id: session.agentId,
+                call_id: session.linkedid,
+                ...(session.textLlm ? { text_llm: session.textLlm } : {}),
+            }
+            : {}),
     };
 }
 
